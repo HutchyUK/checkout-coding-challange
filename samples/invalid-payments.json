@@ -1,0 +1,34 @@
+[
+  {
+    "cardNumber": "2222405343248877",
+    "expiryMonth": 12,
+    "expiryYear": 2028,
+    "currency": "GBP",
+    "amount": 1000,
+    "cvv": "123"
+  },
+  {
+    "cardNumber": "12345",
+    "expiryMonth": 12,
+    "expiryYear": 2028,
+    "currency": "GBP",
+    "amount": 500,
+    "cvv": "123"
+  },
+  {
+    "cardNumber": "2222405343248873",
+    "expiryMonth": 1,
+    "expiryYear": 2020,
+    "currency": "USD",
+    "amount": 500,
+    "cvv": "123"
+  },
+  {
+    "cardNumber": "2222405343248875",
+    "expiryMonth": 12,
+    "expiryYear": 2028,
+    "currency": "JPY",
+    "amount": 0,
+    "cvv": "12"
+  }
+]
