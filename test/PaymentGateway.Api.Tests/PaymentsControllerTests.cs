@@ -1,0 +1,259 @@
+﻿using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+
+using Moq;
+
+using PaymentGateway.Api.Clients;
+using PaymentGateway.Api.Controllers;
+using PaymentGateway.Api.Models;
+using PaymentGateway.Api.Models.BankSimulator;
+using PaymentGateway.Api.Models.Requests;
+using PaymentGateway.Api.Models.Responses;
+using PaymentGateway.Api.Observability;
+using PaymentGateway.Api.Services;
+
+namespace PaymentGateway.Api.Tests;
+
+public class PaymentsControllerTests
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    [Fact]
+    public async Task PostPayment_WhenAuthorized_Returns201AndCanBeRetrieved()
+    {
+        var bankClientMock = new Mock<IBankSimulatorClient>();
+        bankClientMock
+            .Setup(c => c.ProcessPaymentAsync(It.IsAny<BankSimulatorRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new BankSimulatorResponse
+            {
+                Authorized = true,
+                AuthorizationCode = Guid.NewGuid().ToString()
+            });
+
+        using var client = CreateClient(bankClientMock.Object);
+
+        var request = CreateValidRequest("2222405343248877");
+
+        var postResponse = await client.PostAsJsonAsync("/api/Payments", request);
+        var created = await postResponse.Content.ReadFromJsonAsync<PostPaymentResponse>(JsonOptions);
+
+        Assert.Equal(HttpStatusCode.Created, postResponse.StatusCode);
+        Assert.NotNull(postResponse.Headers.Location);
+        Assert.NotNull(created);
+        Assert.Equal(PaymentStatus.Authorized, created.Status);
+        Assert.Equal(8877, created.CardNumberLastFour);
+        Assert.Equal(request.Currency, created.Currency);
+        Assert.Equal(request.Amount, created.Amount);
+
+        var getResponse = await client.GetAsync($"/api/Payments/{created.Id}");
+        var retrieved = await getResponse.Content.ReadFromJsonAsync<GetPaymentResponse>(JsonOptions);
+
+        Assert.Equal(HttpStatusCode.OK, getResponse.StatusCode);
+        Assert.NotNull(retrieved);
+        Assert.Equal(created.Id, retrieved.Id);
+        Assert.Equal(PaymentStatus.Authorized, retrieved.Status);
+        Assert.Equal(8877, retrieved.CardNumberLastFour);
+    }
+
+    [Fact]
+    public async Task PostPayment_WhenDeclined_Returns201AndCanBeRetrieved()
+    {
+        var bankClientMock = new Mock<IBankSimulatorClient>();
+        bankClientMock
+            .Setup(c => c.ProcessPaymentAsync(It.IsAny<BankSimulatorRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new BankSimulatorResponse
+            {
+                Authorized = false,
+                AuthorizationCode = string.Empty
+            });
+
+        using var client = CreateClient(bankClientMock.Object);
+
+        var postResponse = await client.PostAsJsonAsync(
+            "/api/Payments",
+            CreateValidRequest("2222405343248878"));
+
+        var created = await postResponse.Content.ReadFromJsonAsync<PostPaymentResponse>(JsonOptions);
+
+        Assert.Equal(HttpStatusCode.Created, postResponse.StatusCode);
+        Assert.NotNull(created);
+        Assert.Equal(PaymentStatus.Declined, created.Status);
+        Assert.Equal(8878, created.CardNumberLastFour);
+
+        var getResponse = await client.GetAsync($"/api/Payments/{created.Id}");
+        var retrieved = await getResponse.Content.ReadFromJsonAsync<GetPaymentResponse>(JsonOptions);
+
+        Assert.Equal(HttpStatusCode.OK, getResponse.StatusCode);
+        Assert.NotNull(retrieved);
+        Assert.Equal(PaymentStatus.Declined, retrieved.Status);
+    }
+
+    [Fact]
+    public async Task PostPayment_WhenInvalidRequest_Returns400RejectedWithoutCallingBank()
+    {
+        var bankClientMock = new Mock<IBankSimulatorClient>();
+        using var client = CreateClient(bankClientMock.Object);
+
+        var invalidRequest = new PostPaymentRequest
+        {
+            CardNumber = "123",
+            ExpiryMonth = 13,
+            ExpiryYear = 2020,
+            Currency = "ZZZ",
+            Amount = 0,
+            Cvv = "1"
+        };
+
+        var response = await client.PostAsJsonAsync("/api/Payments", invalidRequest);
+        var rejected = await response.Content.ReadFromJsonAsync<RejectedPaymentResponse>(JsonOptions);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.NotNull(rejected);
+        Assert.Equal(PaymentStatus.Rejected, rejected.Status);
+        Assert.NotEmpty(rejected.Message);
+        Assert.NotEmpty(rejected.Errors);
+
+        bankClientMock.Verify(
+            c => c.ProcessPaymentAsync(It.IsAny<BankSimulatorRequest>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Fact]
+    public async Task PostPayment_WhenBankUnavailable_Returns503WithFriendlyMessage()
+    {
+        var bankClientMock = new Mock<IBankSimulatorClient>();
+        bankClientMock
+            .Setup(c => c.ProcessPaymentAsync(It.IsAny<BankSimulatorRequest>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new BankSimulatorUnavailableException("Bank returned 503", HttpStatusCode.ServiceUnavailable));
+
+        using var client = CreateClient(bankClientMock.Object);
+
+        var response = await client.PostAsJsonAsync(
+            "/api/Payments",
+            CreateValidRequest("2222405343248870"));
+
+        var error = await response.Content.ReadFromJsonAsync<ApiErrorResponse>(JsonOptions);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.NotNull(error);
+        Assert.False(string.IsNullOrWhiteSpace(error.Message));
+    }
+
+    [Fact]
+    public async Task GetPayment_WhenNotFound_Returns404WithConsistentErrorResponse()
+    {
+        var bankClientMock = new Mock<IBankSimulatorClient>();
+        using var client = CreateClient(bankClientMock.Object);
+
+        var response = await client.GetAsync($"/api/Payments/{Guid.NewGuid()}");
+        var error = await response.Content.ReadFromJsonAsync<ApiErrorResponse>(JsonOptions);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.NotNull(error);
+        Assert.Equal("Payment not found.", error.Message);
+        Assert.False(string.IsNullOrWhiteSpace(error.CorrelationId));
+    }
+
+    [Fact]
+    public async Task CorrelationId_EchoesSuppliedHeaderAndGeneratesWhenMissing()
+    {
+        var bankClientMock = new Mock<IBankSimulatorClient>();
+        using var client = CreateClient(bankClientMock.Object);
+
+        const string suppliedId = "merchant-trace-123";
+        using var requestWithHeader = new HttpRequestMessage(HttpMethod.Get, "/health/live");
+        requestWithHeader.Headers.Add(CorrelationIdMiddleware.HeaderName, suppliedId);
+
+        var echoedResponse = await client.SendAsync(requestWithHeader);
+        Assert.Equal(HttpStatusCode.OK, echoedResponse.StatusCode);
+        Assert.Equal(suppliedId, echoedResponse.Headers.GetValues(CorrelationIdMiddleware.HeaderName).Single());
+
+        var generatedResponse = await client.GetAsync("/health/live");
+        Assert.Equal(HttpStatusCode.OK, generatedResponse.StatusCode);
+        Assert.False(string.IsNullOrWhiteSpace(
+            generatedResponse.Headers.GetValues(CorrelationIdMiddleware.HeaderName).Single()));
+    }
+
+    [Fact]
+    public async Task MetricsEndpoint_ExposesPrometheusMetricsAfterPayment()
+    {
+        var bankClientMock = new Mock<IBankSimulatorClient>();
+        bankClientMock
+            .Setup(c => c.ProcessPaymentAsync(It.IsAny<BankSimulatorRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new BankSimulatorResponse
+            {
+                Authorized = true,
+                AuthorizationCode = Guid.NewGuid().ToString()
+            });
+
+        using var client = CreateClient(bankClientMock.Object);
+
+        await client.PostAsJsonAsync("/api/Payments", CreateValidRequest("2222405343248877"));
+
+        var metricsResponse = await client.GetAsync("/metrics");
+        var metricsBody = await metricsResponse.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.OK, metricsResponse.StatusCode);
+        Assert.Contains("payments_processed", metricsBody);
+    }
+
+    [Fact]
+    public async Task PostPayment_WhenUnexpectedExceptionOccurs_Returns500WithoutLeakingDetails()
+    {
+        var bankClientMock = new Mock<IBankSimulatorClient>();
+        bankClientMock
+            .Setup(c => c.ProcessPaymentAsync(It.IsAny<BankSimulatorRequest>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("Sensitive internal database detail"));
+
+        using var client = CreateClient(bankClientMock.Object);
+
+        var response = await client.PostAsJsonAsync("/api/Payments", CreateValidRequest("2222405343248877"));
+        var error = await response.Content.ReadFromJsonAsync<ApiErrorResponse>(JsonOptions);
+
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+        Assert.NotNull(error);
+        Assert.DoesNotContain("Sensitive internal database detail", error.Message);
+        Assert.False(string.IsNullOrWhiteSpace(error.CorrelationId));
+    }
+
+    private static HttpClient CreateClient(IBankSimulatorClient bankClient)
+    {
+        var repository = new PaymentsRepository();
+        var factory = new WebApplicationFactory<PaymentsController>();
+
+        return factory.WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services =>
+            {
+                services.RemoveAll<IPaymentsRepository>();
+                services.AddSingleton<IPaymentsRepository>(repository);
+
+                services.RemoveAll<IBankSimulatorClient>();
+                services.AddSingleton(bankClient);
+            }))
+            .CreateClient();
+    }
+
+    private static PostPaymentRequest CreateValidRequest(string cardNumber)
+    {
+        var future = DateTimeOffset.UtcNow.AddYears(1);
+
+        return new PostPaymentRequest
+        {
+            CardNumber = cardNumber,
+            ExpiryMonth = future.Month,
+            ExpiryYear = future.Year,
+            Currency = "GBP",
+            Amount = 1050,
+            Cvv = "123"
+        };
+    }
+}

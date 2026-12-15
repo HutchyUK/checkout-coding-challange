@@ -1,0 +1,26 @@
+services:
+  bank_simulator:
+    container_name: bank_simulator
+    image: bbyars/mountebank:2.8.1
+    ports:
+      - "2525:2525"
+      - "8080:8080"
+    command: --configfile /imposters/bank_simulator.ejs --allowInjection
+    volumes:
+      - type: bind
+        source: ./imposters
+        target: /imposters
+
+  payment_gateway_api:
+    container_name: payment_gateway_api
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "5067:8080"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Production
+      - BankSimulator__BaseUrl=http://bank_simulator:8080
+      - Swagger__Enabled=true
+    depends_on:
+      - bank_simulator

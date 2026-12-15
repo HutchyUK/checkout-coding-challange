@@ -1,0 +1,11 @@
+**/.git
+**/.gitignore
+**/.vs
+**/.vscode
+**/bin
+**/obj
+test/
+imposters/
+*.md
+docker-compose*.yml
+Dockerfile
