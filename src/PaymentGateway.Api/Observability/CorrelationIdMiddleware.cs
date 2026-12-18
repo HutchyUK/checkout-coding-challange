@@ -1,12 +1,13 @@
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 
 namespace PaymentGateway.Api.Observability;
 
 /// <summary>
-/// Middleware that propagates or generates a correlation identifier for every HTTP request
+/// Middleware that propagates (after validation) or generates a correlation identifier for every HTTP request
 /// and attaches it to response headers and logging scopes.
 /// </summary>
-public sealed class CorrelationIdMiddleware
+public sealed partial class CorrelationIdMiddleware
 {
     /// <summary>
     /// HTTP header name used to propagate correlation identifiers.
@@ -28,7 +29,7 @@ public sealed class CorrelationIdMiddleware
     }
 
     /// <summary>
-    /// Extracts or creates a correlation identifier, attaches it to <see cref="HttpContext.TraceIdentifier"/>,
+    /// Extracts (if valid) or creates a correlation identifier, attaches it to <see cref="HttpContext.TraceIdentifier"/>,
     /// response headers, and a structured logging scope.
     /// </summary>
     /// <param name="context">The current HTTP context.</param>
@@ -51,12 +52,18 @@ public sealed class CorrelationIdMiddleware
 
     private static string ResolveCorrelationId(HttpContext context)
     {
-        if (context.Request.Headers.TryGetValue(HeaderName, out var headerValue)
-            && !string.IsNullOrWhiteSpace(headerValue))
+        if (context.Request.Headers.TryGetValue(HeaderName, out var headerValue))
         {
-            return headerValue.ToString();
+            var candidate = headerValue.ToString().Trim();
+            if (ValidCorrelationIdRegex().IsMatch(candidate))
+            {
+                return candidate;
+            }
         }
 
         return Activity.Current?.TraceId.ToString() ?? Guid.NewGuid().ToString("N");
     }
+
+    [GeneratedRegex("^[a-zA-Z0-9._-]{1,64}$", RegexOptions.CultureInvariant)]
+    private static partial Regex ValidCorrelationIdRegex();
 }

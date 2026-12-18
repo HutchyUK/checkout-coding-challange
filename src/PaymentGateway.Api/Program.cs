@@ -1,7 +1,6 @@
-using System.Globalization;
+using System.Net;
 using System.Reflection;
 using System.Text.Json.Serialization;
-using System.Threading.RateLimiting;
 
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Mvc;
@@ -15,13 +14,12 @@ using PaymentGateway.Api.Clients;
 using PaymentGateway.Api.Configuration;
 using PaymentGateway.Api.Filters;
 using PaymentGateway.Api.Mappers;
-using PaymentGateway.Api.Models;
-using PaymentGateway.Api.Models.Responses;
 using PaymentGateway.Api.Observability;
 using PaymentGateway.Api.Services;
 using PaymentGateway.Common.Utilities;
 
 using Polly;
+using Polly.Timeout;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -50,7 +48,7 @@ builder.Services.AddSwaggerGen(options =>
     {
         Title = "Payment Gateway API",
         Version = "v1",
-        Description = "API for processing, importing, querying, and retrieving card payments with idempotency, duplicate protection, and circuit breaker resilience."
+        Description = "API for processing, importing, querying, and retrieving merchant-scoped card payments with idempotency, concurrency-safe duplicate protection, and circuit breaker resilience."
     });
 
     var assemblies = new[] { Assembly.GetExecutingAssembly(), typeof(StringMasking).Assembly };
@@ -67,9 +65,13 @@ builder.Services.AddSwaggerGen(options =>
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<PaymentMapper>();
 builder.Services.AddSingleton<PaymentMetrics>();
+builder.Services.AddSingleton<KeyedAsyncLock>();
+builder.Services.AddSingleton<IPaymentFingerprintService, HmacPaymentFingerprintService>();
 builder.Services.AddSingleton<IPaymentsRepository, PaymentsRepository>();
 builder.Services.AddSingleton<IIdempotencyStore, InMemoryIdempotencyStore>();
+builder.Services.AddSingleton<IPaymentWriteRateLimiter, PaymentWriteRateLimiter>();
 builder.Services.AddScoped<IPaymentsService, PaymentsService>();
+builder.Services.AddScoped<IPaymentBatchService, PaymentBatchService>();
 
 builder.Services
     .AddOptions<BankSimulatorOptions>()
@@ -94,59 +96,31 @@ builder.Services
         var options = context.ServiceProvider.GetRequiredService<IOptions<BankSimulatorOptions>>().Value;
 
         // Intentionally no automatic retry on POST /payments to prevent double-charging.
-        pipelineBuilder
-            .AddCircuitBreaker(new HttpCircuitBreakerStrategyOptions
+        if (options.CircuitBreakerEnabled)
+        {
+            pipelineBuilder.AddCircuitBreaker(new HttpCircuitBreakerStrategyOptions
             {
                 FailureRatio = options.CircuitBreakerFailureRatio,
                 MinimumThroughput = options.CircuitBreakerMinimumThroughput,
                 SamplingDuration = TimeSpan.FromSeconds(options.CircuitBreakerSamplingDurationSeconds),
-                BreakDuration = TimeSpan.FromSeconds(options.CircuitBreakerBreakDurationSeconds)
-            })
-            .AddTimeout(TimeSpan.FromSeconds(options.TimeoutSeconds));
+                BreakDuration = TimeSpan.FromSeconds(options.CircuitBreakerBreakDurationSeconds),
+                // Only treat genuine upstream outages/timeouts (5xx, 408, network errors, timeouts) as breaker failures;
+                // never trip the circuit breaker on gateway-side 4xx contract errors (e.g., 400 Bad Request) or caller cancellations.
+                ShouldHandle = args => ValueTask.FromResult(args.Outcome switch
+                {
+                    { Exception: HttpRequestException or TimeoutRejectedException } => true,
+                    { Result.StatusCode: HttpStatusCode.RequestTimeout or >= HttpStatusCode.InternalServerError } => true,
+                    _ => false
+                })
+            });
+        }
+
+        pipelineBuilder.AddTimeout(TimeSpan.FromSeconds(options.TimeoutSeconds));
     });
 
 builder.Services.AddHttpClient(BankSimulatorHealthCheck.HttpClientName, client =>
 {
     client.Timeout = TimeSpan.FromSeconds(3);
-});
-
-builder.Services.AddRateLimiter(rateLimiterOptions =>
-{
-    rateLimiterOptions.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-    rateLimiterOptions.OnRejected = async (context, cancellationToken) =>
-    {
-        if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
-        {
-            context.HttpContext.Response.Headers.RetryAfter =
-                Math.Max(1, (int)Math.Ceiling(retryAfter.TotalSeconds)).ToString(CultureInfo.InvariantCulture);
-        }
-
-        await context.HttpContext.Response.WriteAsJsonAsync(
-            new ApiErrorResponse
-            {
-                Message = "Too many payment requests. Please wait a moment and try again.",
-                CorrelationId = context.HttpContext.TraceIdentifier
-            },
-            cancellationToken);
-    };
-
-    rateLimiterOptions.AddPolicy("payments-write", httpContext =>
-    {
-        var options = httpContext.RequestServices.GetRequiredService<IOptions<PaymentGatewayOptions>>().Value;
-        if (!options.RateLimitingEnabled)
-        {
-            return RateLimitPartition.GetNoLimiter("disabled");
-        }
-
-        var partitionKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "local";
-        return RateLimitPartition.GetFixedWindowLimiter(partitionKey, _ => new FixedWindowRateLimiterOptions
-        {
-            PermitLimit = options.RateLimitPermitLimit,
-            Window = TimeSpan.FromSeconds(options.RateLimitWindowSeconds),
-            QueueLimit = 0,
-            AutoReplenishment = true
-        });
-    });
 });
 
 builder.Services
@@ -187,12 +161,13 @@ if (app.Environment.IsDevelopment() || app.Configuration.GetValue<bool>("Swagger
     });
 }
 
+// In Production container deployments (see docker-compose.yml), TLS is terminated at the reverse proxy/ingress
+// and internal container traffic uses HTTP on port 8080; enable HTTPS redirection only for non-container/local environments.
 if (!app.Environment.IsProduction())
 {
     app.UseHttpsRedirection();
 }
 
-app.UseRateLimiter();
 app.UseAuthorization();
 
 app.MapPrometheusScrapingEndpoint();
