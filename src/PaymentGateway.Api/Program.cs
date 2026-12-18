@@ -65,7 +65,7 @@ builder.Services.AddSwaggerGen(options =>
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<PaymentMapper>();
 builder.Services.AddSingleton<PaymentMetrics>();
-builder.Services.AddSingleton<KeyedAsyncLock>();
+builder.Services.AddSingleton<IDuplicatePaymentGuard, DuplicatePaymentGuard>();
 builder.Services.AddSingleton<IPaymentFingerprintService, HmacPaymentFingerprintService>();
 builder.Services.AddSingleton<IPaymentsRepository, PaymentsRepository>();
 builder.Services.AddSingleton<IIdempotencyStore, InMemoryIdempotencyStore>();

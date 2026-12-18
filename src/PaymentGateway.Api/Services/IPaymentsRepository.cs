@@ -9,11 +9,10 @@ namespace PaymentGateway.Api.Services;
 public interface IPaymentsRepository
 {
     /// <summary>
-    /// Persists a processed payment and optionally indexes its keyed HMAC fingerprint for duplicate detection.
+    /// Persists a processed payment.
     /// </summary>
     /// <param name="payment">The payment to store.</param>
-    /// <param name="authorizedFingerprint">Optional keyed HMAC-SHA256 fingerprint indexed only in memory for recent authorized duplicate checks.</param>
-    void Add(Payment payment, string? authorizedFingerprint = null);
+    void Add(Payment payment);
 
     /// <summary>
     /// Retrieves a payment by its unique identifier within the specified merchant scope.
@@ -22,14 +21,6 @@ public interface IPaymentsRepository
     /// <param name="merchantId">The owning merchant identifier.</param>
     /// <returns>The stored <see cref="Payment"/>, or <c>null</c> if not found in the merchant's scope.</returns>
     Payment? Get(Guid id, string merchantId = Payment.DefaultMerchantId);
-
-    /// <summary>
-    /// Checks whether an authorized payment with the same keyed HMAC fingerprint exists at or after <paramref name="sinceUtc"/>.
-    /// </summary>
-    /// <param name="fingerprint">The merchant-scoped keyed HMAC-SHA256 payment fingerprint.</param>
-    /// <param name="sinceUtc">The start of the duplicate detection window (UTC).</param>
-    /// <returns><c>true</c> if a recent matching authorized payment exists; otherwise <c>false</c>.</returns>
-    bool HasRecentAuthorizedDuplicate(string fingerprint, DateTimeOffset sinceUtc);
 
     /// <summary>
     /// Queries stored payments for the specified merchant with optional filtering and pagination, ordered newest first.

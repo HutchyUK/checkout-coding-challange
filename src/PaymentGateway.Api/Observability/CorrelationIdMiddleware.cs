@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Text.RegularExpressions;
 
 namespace PaymentGateway.Api.Observability;
 
@@ -7,7 +6,7 @@ namespace PaymentGateway.Api.Observability;
 /// Middleware that propagates (after validation) or generates a correlation identifier for every HTTP request
 /// and attaches it to response headers and logging scopes.
 /// </summary>
-public sealed partial class CorrelationIdMiddleware
+public sealed class CorrelationIdMiddleware
 {
     /// <summary>
     /// HTTP header name used to propagate correlation identifiers.
@@ -55,7 +54,7 @@ public sealed partial class CorrelationIdMiddleware
         if (context.Request.Headers.TryGetValue(HeaderName, out var headerValue))
         {
             var candidate = headerValue.ToString().Trim();
-            if (ValidCorrelationIdRegex().IsMatch(candidate))
+            if (SafeHeaderIdentifier.IsValidIdentifier(candidate))
             {
                 return candidate;
             }
@@ -63,7 +62,4 @@ public sealed partial class CorrelationIdMiddleware
 
         return Activity.Current?.TraceId.ToString() ?? Guid.NewGuid().ToString("N");
     }
-
-    [GeneratedRegex("^[a-zA-Z0-9._-]{1,64}$", RegexOptions.CultureInvariant)]
-    private static partial Regex ValidCorrelationIdRegex();
 }

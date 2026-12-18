@@ -1,41 +1,22 @@
 ﻿using System.Collections.Concurrent;
 
-using PaymentGateway.Api.Models;
 using PaymentGateway.Api.Models.Domain;
 using PaymentGateway.Api.Models.Requests;
 
 namespace PaymentGateway.Api.Services;
 
 /// <summary>
-/// Thread-safe, append-only in-memory repository for storing, querying, and retrieving merchant-scoped payments,
-/// with an O(1) in-memory secondary index for recent authorized duplicate detection.
+/// Thread-safe, append-only in-memory repository for storing, querying, and retrieving merchant-scoped payments.
 /// </summary>
 public class PaymentsRepository : IPaymentsRepository
 {
-    private const int FingerprintPruneThreshold = 1024;
-    private static readonly TimeSpan MaxFingerprintRetention = TimeSpan.FromHours(24);
-
     private readonly ConcurrentDictionary<Guid, Payment> _payments = new();
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _latestAuthorizedByFingerprint = new(StringComparer.Ordinal);
 
     /// <inheritdoc />
-    public void Add(Payment payment, string? authorizedFingerprint = null)
+    public void Add(Payment payment)
     {
         ArgumentNullException.ThrowIfNull(payment);
         _payments[payment.Id] = payment;
-
-        if (payment.Status == PaymentStatus.Authorized && !string.IsNullOrEmpty(authorizedFingerprint))
-        {
-            if (_latestAuthorizedByFingerprint.Count >= FingerprintPruneThreshold)
-            {
-                PruneExpiredFingerprints(payment.CreatedAtUtc - MaxFingerprintRetention);
-            }
-
-            _latestAuthorizedByFingerprint.AddOrUpdate(
-                authorizedFingerprint,
-                payment.CreatedAtUtc,
-                (_, existing) => payment.CreatedAtUtc > existing ? payment.CreatedAtUtc : existing);
-        }
     }
 
     /// <inheritdoc />
@@ -49,18 +30,6 @@ public class PaymentsRepository : IPaymentsRepository
         return string.Equals(payment.MerchantId, merchantId, StringComparison.Ordinal)
             ? payment
             : null;
-    }
-
-    /// <inheritdoc />
-    public bool HasRecentAuthorizedDuplicate(string fingerprint, DateTimeOffset sinceUtc)
-    {
-        if (string.IsNullOrEmpty(fingerprint))
-        {
-            return false;
-        }
-
-        return _latestAuthorizedByFingerprint.TryGetValue(fingerprint, out var latest)
-            && latest >= sinceUtc;
     }
 
     /// <inheritdoc />
@@ -118,16 +87,5 @@ public class PaymentsRepository : IPaymentsRepository
             Items = ordered.GetRange(offset, count),
             TotalCount = totalCount
         };
-    }
-
-    private void PruneExpiredFingerprints(DateTimeOffset cutoffUtc)
-    {
-        foreach (var kvp in _latestAuthorizedByFingerprint)
-        {
-            if (kvp.Value < cutoffUtc)
-            {
-                _latestAuthorizedByFingerprint.TryRemove(kvp);
-            }
-        }
     }
 }

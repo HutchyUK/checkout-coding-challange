@@ -20,9 +20,11 @@ public class PaymentsServiceTests : IDisposable
     private readonly Mock<IBankSimulatorClient> _bankClientMock = new();
     private readonly Mock<IPaymentsRepository> _repositoryMock = new();
     private readonly InMemoryIdempotencyStore _idempotencyStore = new();
+    private readonly DuplicatePaymentGuard _duplicateGuard = new(
+        TimeProvider.System,
+        Options.Create(new PaymentGatewayOptions { DuplicateWindowMinutes = 5 }));
     private readonly HmacPaymentFingerprintService _fingerprintService = new(
         Options.Create(new PaymentGatewayOptions { FingerprintHashKey = "test-hmac-secret-key" }));
-    private readonly KeyedAsyncLock _duplicateLock = new();
     private readonly PaymentMapper _mapper = new();
     private readonly PaymentMetrics _metrics = new();
     private readonly PaymentsService _sut;
@@ -33,19 +35,18 @@ public class PaymentsServiceTests : IDisposable
             _bankClientMock.Object,
             _repositoryMock.Object,
             _idempotencyStore,
+            _duplicateGuard,
             _fingerprintService,
-            _duplicateLock,
             _mapper,
             _metrics,
             TimeProvider.System,
-            Options.Create(new PaymentGatewayOptions { DuplicateWindowMinutes = 5 }),
             NullLogger<PaymentsService>.Instance);
     }
 
     public void Dispose()
     {
         _idempotencyStore.Dispose();
-        _duplicateLock.Dispose();
+        _duplicateGuard.Dispose();
         _metrics.Dispose();
     }
 
@@ -80,8 +81,7 @@ public class PaymentsServiceTests : IDisposable
                     p.MerchantId == Payment.DefaultMerchantId &&
                     p.Status == PaymentStatus.Authorized &&
                     p.CardNumberLastFour == "0077" &&
-                    p.AuthorizationCode == "auth-code-1"),
-                It.Is<string?>(fp => !string.IsNullOrEmpty(fp))),
+                    p.AuthorizationCode == "auth-code-1")),
             Times.Once);
     }
 
@@ -103,9 +103,7 @@ public class PaymentsServiceTests : IDisposable
         Assert.Equal("8878", result.Response.CardNumberLastFour);
 
         _repositoryMock.Verify(
-            r => r.Add(
-                It.Is<Payment>(p => p.Id == result.Response.Id && p.Status == PaymentStatus.Declined),
-                null),
+            r => r.Add(It.Is<Payment>(p => p.Id == result.Response.Id && p.Status == PaymentStatus.Declined)),
             Times.Once);
     }
 
@@ -113,9 +111,8 @@ public class PaymentsServiceTests : IDisposable
     public async Task ProcessPaymentAsync_WhenUnkeyedDuplicateDetected_ThrowsDuplicatePaymentExceptionWithoutCallingBankOrStoring()
     {
         var request = CreateRequest("2222405343248877");
-        _repositoryMock
-            .Setup(r => r.HasRecentAuthorizedDuplicate(It.IsAny<string>(), It.IsAny<DateTimeOffset>()))
-            .Returns(true);
+        var fingerprint = _fingerprintService.ComputeFingerprint(Payment.DefaultMerchantId, request);
+        _duplicateGuard.RecordAuthorized(fingerprint, DateTimeOffset.UtcNow);
 
         await Assert.ThrowsAsync<DuplicatePaymentException>(() => _sut.ProcessPaymentAsync(request));
 
@@ -124,7 +121,7 @@ public class PaymentsServiceTests : IDisposable
             Times.Never);
 
         _repositoryMock.Verify(
-            r => r.Add(It.IsAny<Payment>(), It.IsAny<string?>()),
+            r => r.Add(It.IsAny<Payment>()),
             Times.Never);
     }
 
@@ -132,9 +129,9 @@ public class PaymentsServiceTests : IDisposable
     public async Task ProcessPaymentAsync_WhenNewIdempotencyKeySupplied_AllowsGenuineRepeatPurchase()
     {
         var request = CreateRequest("2222405343248877");
-        _repositoryMock
-            .Setup(r => r.HasRecentAuthorizedDuplicate(It.IsAny<string>(), It.IsAny<DateTimeOffset>()))
-            .Returns(true);
+        var fingerprint = _fingerprintService.ComputeFingerprint(Payment.DefaultMerchantId, request);
+        _duplicateGuard.RecordAuthorized(fingerprint, DateTimeOffset.UtcNow);
+
         _bankClientMock
             .Setup(c => c.ProcessPaymentAsync(It.IsAny<BankSimulatorRequest>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new BankSimulatorResponse { Authorized = true, AuthorizationCode = "auth-repeat" });
@@ -195,7 +192,7 @@ public class PaymentsServiceTests : IDisposable
 
         await Assert.ThrowsAsync<BankSimulatorUnavailableException>(() => _sut.ProcessPaymentAsync(request));
 
-        _repositoryMock.Verify(r => r.Add(It.IsAny<Payment>(), It.IsAny<string?>()), Times.Never);
+        _repositoryMock.Verify(r => r.Add(It.IsAny<Payment>()), Times.Never);
     }
 
     [Fact]

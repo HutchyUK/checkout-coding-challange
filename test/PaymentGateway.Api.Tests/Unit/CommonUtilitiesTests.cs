@@ -137,15 +137,13 @@ public class CommonUtilitiesTests
             CreatedAtUtc = now
         };
 
-        repository.Add(p1, authorizedFingerprint: "fp-1");
+        repository.Add(p1);
         repository.Add(p2);
-        repository.Add(p3, authorizedFingerprint: "fp-3");
+        repository.Add(p3);
 
         Assert.Equal(p1.Id, repository.Get(p1.Id, "merchant-a")?.Id);
         Assert.Null(repository.Get(p1.Id, "merchant-b"));
         Assert.Null(repository.Get(Guid.NewGuid(), "merchant-a"));
-        Assert.True(repository.HasRecentAuthorizedDuplicate("fp-1", now.AddMinutes(-5)));
-        Assert.False(repository.HasRecentAuthorizedDuplicate("fp-2", now.AddMinutes(-5)));
 
         var queryA = repository.Query(new PaymentQueryParameters
         {
@@ -164,13 +162,50 @@ public class CommonUtilitiesTests
     }
 
     [Fact]
-    public async Task InMemoryIdempotencyStore_ExpiresEntriesAfterTtlAndCleansUpLocks()
+    public async Task DuplicatePaymentGuard_BlocksWithinWindowAndAllowsAfterWindowExpires()
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 18, 12, 0, 0, TimeSpan.Zero));
+        var options = Options.Create(new PaymentGatewayOptions { DuplicateWindowMinutes = 5 });
+
+        using var guard = new DuplicatePaymentGuard(clock, options);
+        var calls = 0;
+
+        await guard.ExecuteGuardedAsync("fp-1", () =>
+        {
+            calls++;
+            return Task.FromResult(new ProcessPaymentResult(new PostPaymentResponse { Id = Guid.NewGuid(), Status = PaymentStatus.Authorized }));
+        });
+
+        // Within 5m window -> blocked
+        clock.Advance(TimeSpan.FromMinutes(3));
+        await Assert.ThrowsAsync<DuplicatePaymentException>(() =>
+            guard.ExecuteGuardedAsync("fp-1", () =>
+            {
+                calls++;
+                return Task.FromResult(new ProcessPaymentResult(new PostPaymentResponse { Id = Guid.NewGuid(), Status = PaymentStatus.Authorized }));
+            }));
+
+        Assert.Equal(1, calls);
+
+        // Past 5m window -> allowed
+        clock.Advance(TimeSpan.FromMinutes(3));
+        await guard.ExecuteGuardedAsync("fp-1", () =>
+        {
+            calls++;
+            return Task.FromResult(new ProcessPaymentResult(new PostPaymentResponse { Id = Guid.NewGuid(), Status = PaymentStatus.Authorized }));
+        });
+
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task InMemoryIdempotencyStore_ExpiresEntriesAfterTtlEvictsOverflowAndCleansUpLocks()
     {
         var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 18, 12, 0, 0, TimeSpan.Zero));
         var options = Options.Create(new PaymentGatewayOptions
         {
             IdempotencyTtlMinutes = 10,
-            MaxIdempotencyEntries = 100
+            MaxIdempotencyEntries = 2
         });
 
         using var store = new InMemoryIdempotencyStore(clock, options);
@@ -197,16 +232,25 @@ public class CommonUtilitiesTests
         Assert.Equal(first.Response.Id, replay.Response.Id);
         Assert.Equal(1, calls);
 
+        // Add k2 and k3 to trigger MaxIdempotencyEntries (2) overflow eviction
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await store.ExecuteAsync("k2", "hash-2", () =>
+            Task.FromResult(new ProcessPaymentResult(new PostPaymentResponse { Id = Guid.NewGuid() })));
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await store.ExecuteAsync("k3", "hash-3", () =>
+            Task.FromResult(new ProcessPaymentResult(new PostPaymentResponse { Id = Guid.NewGuid() })));
+
+        Assert.True(store.EntryCount <= 2);
+
         // Past TTL -> expired and re-executed
-        clock.Advance(TimeSpan.FromMinutes(6));
-        var afterExpiry = await store.ExecuteAsync("k1", "hash-1", () =>
+        clock.Advance(TimeSpan.FromMinutes(11));
+        var afterExpiry = await store.ExecuteAsync("k3", "hash-3", () =>
         {
             calls++;
             return Task.FromResult(new ProcessPaymentResult(new PostPaymentResponse { Id = Guid.NewGuid() }));
         });
 
         Assert.False(afterExpiry.IsReplayed);
-        Assert.NotEqual(first.Response.Id, afterExpiry.Response.Id);
         Assert.Equal(2, calls);
         Assert.Equal(0, store.ActiveLockCount);
     }

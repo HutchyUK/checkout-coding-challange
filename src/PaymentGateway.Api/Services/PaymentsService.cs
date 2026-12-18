@@ -1,7 +1,4 @@
-using Microsoft.Extensions.Options;
-
 using PaymentGateway.Api.Clients;
-using PaymentGateway.Api.Configuration;
 using PaymentGateway.Api.Mappers;
 using PaymentGateway.Api.Models;
 using PaymentGateway.Api.Models.Domain;
@@ -20,12 +17,11 @@ public class PaymentsService : IPaymentsService
     private readonly IBankSimulatorClient _bankSimulatorClient;
     private readonly IPaymentsRepository _paymentsRepository;
     private readonly IIdempotencyStore _idempotencyStore;
+    private readonly IDuplicatePaymentGuard _duplicateGuard;
     private readonly IPaymentFingerprintService _fingerprintService;
-    private readonly KeyedAsyncLock _duplicateLock;
     private readonly PaymentMapper _mapper;
     private readonly PaymentMetrics _metrics;
     private readonly TimeProvider _timeProvider;
-    private readonly PaymentGatewayOptions _options;
     private readonly ILogger<PaymentsService> _logger;
 
     /// <summary>
@@ -35,23 +31,21 @@ public class PaymentsService : IPaymentsService
         IBankSimulatorClient bankSimulatorClient,
         IPaymentsRepository paymentsRepository,
         IIdempotencyStore idempotencyStore,
+        IDuplicatePaymentGuard duplicateGuard,
         IPaymentFingerprintService fingerprintService,
-        KeyedAsyncLock duplicateLock,
         PaymentMapper mapper,
         PaymentMetrics metrics,
         TimeProvider timeProvider,
-        IOptions<PaymentGatewayOptions> options,
         ILogger<PaymentsService> logger)
     {
         _bankSimulatorClient = bankSimulatorClient ?? throw new ArgumentNullException(nameof(bankSimulatorClient));
         _paymentsRepository = paymentsRepository ?? throw new ArgumentNullException(nameof(paymentsRepository));
         _idempotencyStore = idempotencyStore ?? throw new ArgumentNullException(nameof(idempotencyStore));
+        _duplicateGuard = duplicateGuard ?? throw new ArgumentNullException(nameof(duplicateGuard));
         _fingerprintService = fingerprintService ?? throw new ArgumentNullException(nameof(fingerprintService));
-        _duplicateLock = duplicateLock ?? throw new ArgumentNullException(nameof(duplicateLock));
         _mapper = mapper ?? throw new ArgumentNullException(nameof(mapper));
         _metrics = metrics ?? throw new ArgumentNullException(nameof(metrics));
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
-        _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
 
@@ -73,12 +67,15 @@ public class PaymentsService : IPaymentsService
             return _idempotencyStore.ExecuteAsync(
                 idempotencyKey.Trim(),
                 fingerprint,
-                () => ExecuteBankAuthorizationAsync(request, merchantId, fingerprint, cancellationToken),
+                () => ExecuteBankAuthorizationAsync(request, merchantId, fingerprint, recordDuplicateIndex: true, cancellationToken),
                 merchantId,
                 cancellationToken);
         }
 
-        return ProcessUnkeyedWithDuplicateGuardAsync(request, merchantId, fingerprint, cancellationToken);
+        return _duplicateGuard.ExecuteGuardedAsync(
+            fingerprint,
+            () => ExecuteBankAuthorizationAsync(request, merchantId, fingerprint, recordDuplicateIndex: false, cancellationToken),
+            cancellationToken);
     }
 
     /// <inheritdoc />
@@ -107,47 +104,11 @@ public class PaymentsService : IPaymentsService
         };
     }
 
-    private async Task<ProcessPaymentResult> ProcessUnkeyedWithDuplicateGuardAsync(
-        PostPaymentRequest request,
-        string merchantId,
-        string fingerprint,
-        CancellationToken cancellationToken)
-    {
-        if (_options.DuplicateWindowMinutes <= 0)
-        {
-            return await ExecuteBankAuthorizationAsync(request, merchantId, fingerprint, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        // Serialize check-then-authorize per keyed fingerprint so simultaneous identical unkeyed requests
-        // cannot race past duplicate detection and double-charge the card.
-        using var fingerprintLock = await _duplicateLock
-            .AcquireAsync(fingerprint, cancellationToken)
-            .ConfigureAwait(false);
-
-        var now = _timeProvider.GetUtcNow();
-        var duplicateWindowStart = now.AddMinutes(-_options.DuplicateWindowMinutes);
-
-        if (_paymentsRepository.HasRecentAuthorizedDuplicate(fingerprint, duplicateWindowStart))
-        {
-            _logger.LogWarning(
-                "Blocked duplicate unkeyed payment for merchant {MerchantId} ({Amount} {Currency}) within {WindowMinutes}m window.",
-                merchantId,
-                request.Amount,
-                request.Currency,
-                _options.DuplicateWindowMinutes);
-
-            throw new DuplicatePaymentException();
-        }
-
-        return await ExecuteBankAuthorizationAsync(request, merchantId, fingerprint, cancellationToken)
-            .ConfigureAwait(false);
-    }
-
     private async Task<ProcessPaymentResult> ExecuteBankAuthorizationAsync(
         PostPaymentRequest request,
         string merchantId,
         string fingerprint,
+        bool recordDuplicateIndex,
         CancellationToken cancellationToken)
     {
         var bankRequest = _mapper.ToBankSimulatorRequest(request);
@@ -168,9 +129,12 @@ public class PaymentsService : IPaymentsService
             bankResponse.AuthorizationCode,
             now);
 
-        _paymentsRepository.Add(
-            payment,
-            authorizedFingerprint: status == PaymentStatus.Authorized ? fingerprint : null);
+        _paymentsRepository.Add(payment);
+
+        if (recordDuplicateIndex && status == PaymentStatus.Authorized)
+        {
+            _duplicateGuard.RecordAuthorized(fingerprint, now);
+        }
 
         _metrics.RecordPaymentOutcome(
             status == PaymentStatus.Authorized ? "authorized" : "declined",

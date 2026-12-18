@@ -42,9 +42,9 @@ public sealed class PaymentBatchService : IPaymentBatchService
     }
 
     /// <inheritdoc />
-    public int CountCsvItems(string csvContent)
+    public ParsedCsvBatch ParseCsv(string csvContent)
     {
-        return CsvPaymentParser.Parse(csvContent).Count;
+        return new ParsedCsvBatch(CsvPaymentParser.Parse(csvContent));
     }
 
     /// <inheritdoc />
@@ -64,14 +64,14 @@ public sealed class PaymentBatchService : IPaymentBatchService
     }
 
     /// <inheritdoc />
-    public Task<ImportPaymentsResponse> ImportPaymentsFromCsvAsync(
-        string csvContent,
+    public Task<ImportPaymentsResponse> ImportPaymentsAsync(
+        ParsedCsvBatch batch,
         bool failOnError,
         string merchantId = Payment.DefaultMerchantId,
         CancellationToken cancellationToken = default)
     {
-        var parsedItems = CsvPaymentParser.Parse(csvContent);
-        return ImportParsedItemsAsync(parsedItems, failOnError, merchantId, cancellationToken);
+        ArgumentNullException.ThrowIfNull(batch);
+        return ImportParsedItemsAsync(batch.Items, failOnError, merchantId, cancellationToken);
     }
 
     private async Task<ImportPaymentsResponse> ImportParsedItemsAsync(
@@ -148,6 +148,21 @@ public sealed class PaymentBatchService : IPaymentBatchService
         using var semaphore = new SemaphoreSlim(maxConcurrency, maxConcurrency);
         var tasks = new List<Task>(items.Count);
 
+        async Task ProcessBoundedAsync(int index, ParsedBatchItem item)
+        {
+            await semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var (itemResult, _) = await ProcessSingleItemAsync(item, merchantId, cancellationToken)
+                    .ConfigureAwait(false);
+                results[index] = itemResult;
+            }
+            finally
+            {
+                semaphore.Release();
+            }
+        }
+
         for (var i = 0; i < items.Count; i++)
         {
             if (results[i] is not null)
@@ -156,23 +171,7 @@ public sealed class PaymentBatchService : IPaymentBatchService
                 continue;
             }
 
-            var index = i;
-            var item = items[index];
-
-            tasks.Add(Task.Run(async () =>
-            {
-                await semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
-                try
-                {
-                    var (itemResult, _) = await ProcessSingleItemAsync(item, merchantId, cancellationToken)
-                        .ConfigureAwait(false);
-                    results[index] = itemResult;
-                }
-                finally
-                {
-                    semaphore.Release();
-                }
-            }, cancellationToken));
+            tasks.Add(ProcessBoundedAsync(i, items[i]));
         }
 
         await Task.WhenAll(tasks).ConfigureAwait(false);

@@ -1,5 +1,4 @@
 ﻿using System.Globalization;
-using System.Text.RegularExpressions;
 
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
@@ -22,7 +21,7 @@ namespace PaymentGateway.Api.Controllers;
 [Route("api/[controller]")]
 [ApiController]
 [Produces("application/json")]
-public partial class PaymentsController : ControllerBase
+public class PaymentsController : ControllerBase
 {
     /// <summary>
     /// Request header name for merchant-supplied idempotency keys.
@@ -39,6 +38,8 @@ public partial class PaymentsController : ControllerBase
     /// Response header indicating a cached response was replayed for an idempotent request.
     /// </summary>
     public const string IdempotentReplayedHeader = "X-Idempotent-Replayed";
+
+    private const long MaxBatchPayloadBytes = 1_048_576; // 1 MB
 
     private readonly IPaymentsService _paymentsService;
     private readonly IPaymentBatchService _batchService;
@@ -68,13 +69,13 @@ public partial class PaymentsController : ControllerBase
     /// Processes a card payment through the acquiring bank with optional idempotency and duplicate protection.
     /// </summary>
     /// <param name="request">The card payment request details.</param>
-    /// <param name="idempotencyKey">Optional unique key to safely replay identical requests without double-charging, or to submit intentional repeat purchases.</param>
+    /// <param name="idempotencyKey">Optional unique key (1-128 safe chars) to safely replay identical requests without double-charging, or to submit intentional repeat purchases.</param>
     /// <param name="merchantId">Optional merchant identifier for tenant isolation (defaults to <c>default</c> when omitted).</param>
     /// <param name="cancellationToken">A token to cancel the request.</param>
     /// <returns>The payment summary including its authorization status and masked card digits.</returns>
     /// <response code="201">The payment was processed by the acquiring bank (Authorized or Declined). Includes a Location header.</response>
     /// <response code="200">Returned when replaying an idempotent request (with X-Idempotent-Replayed: true).</response>
-    /// <response code="400">The payment request was rejected due to invalid input data.</response>
+    /// <response code="400">The payment request or headers were rejected due to invalid input data.</response>
     /// <response code="409">The Idempotency-Key was reused with a different payload, or an identical unkeyed payment was already authorized within the duplicate window.</response>
     /// <response code="429">Rate limit exceeded.</response>
     /// <response code="500">An unexpected server error occurred.</response>
@@ -103,6 +104,11 @@ public partial class PaymentsController : ControllerBase
             return BadRequest(merchantError);
         }
 
+        if (!TryValidateIdempotencyKey(idempotencyKey, out var normalizedIdempotencyKey, out var idempotencyError))
+        {
+            return BadRequest(idempotencyError);
+        }
+
         if (TryCreateRateLimitResponse(permitCount: 1, out var rateLimitResult))
         {
             return rateLimitResult;
@@ -110,7 +116,7 @@ public partial class PaymentsController : ControllerBase
 
         var result = await _paymentsService.ProcessPaymentAsync(
             request,
-            idempotencyKey,
+            normalizedIdempotencyKey,
             resolvedMerchantId,
             cancellationToken);
 
@@ -227,10 +233,11 @@ public partial class PaymentsController : ControllerBase
     /// <returns>Batch import summary and per-item results.</returns>
     /// <response code="200">The batch was processed (all succeeded, or partial success when failOnError=false).</response>
     /// <response code="207">The batch halted mid-processing under failOnError=true; earlier bank-processed payments remain persisted.</response>
-    /// <response code="400">The batch was empty, exceeded MaxBatchSize, or aborted before bank calls due to validation errors.</response>
+    /// <response code="400">The batch was empty, malformed, exceeded MaxBatchSize, or aborted before bank calls due to validation errors.</response>
     /// <response code="429">Rate limit exceeded (each batch item consumes 1 write permit).</response>
     [HttpPost("import")]
     [SkipAutoValidation]
+    [RequestSizeLimit(MaxBatchPayloadBytes)]
     [Consumes("application/json")]
     [ProducesResponseType(typeof(ImportPaymentsResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ImportPaymentsResponse), StatusCodes.Status207MultiStatus)]
@@ -247,7 +254,20 @@ public partial class PaymentsController : ControllerBase
             return BadRequest(merchantError);
         }
 
-        if (requests is null || requests.Count == 0)
+        if (requests is null)
+        {
+            var message = ModelState.IsValid
+                ? "At least one payment request must be supplied."
+                : "Invalid JSON batch payload.";
+
+            return BadRequest(new ApiErrorResponse
+            {
+                Message = message,
+                CorrelationId = HttpContext.TraceIdentifier
+            });
+        }
+
+        if (requests.Count == 0)
         {
             return BadRequest(new ApiErrorResponse
             {
@@ -297,6 +317,7 @@ public partial class PaymentsController : ControllerBase
     /// <response code="400">No CSV content was supplied, batch exceeded MaxBatchSize, or aborted before bank calls due to validation errors.</response>
     /// <response code="429">Rate limit exceeded (each CSV row consumes 1 write permit).</response>
     [HttpPost("import/csv")]
+    [RequestSizeLimit(MaxBatchPayloadBytes)]
     [Consumes("multipart/form-data", "text/csv")]
     [ProducesResponseType(typeof(ImportPaymentsResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ImportPaymentsResponse), StatusCodes.Status207MultiStatus)]
@@ -335,8 +356,8 @@ public partial class PaymentsController : ControllerBase
             });
         }
 
-        var rowCount = _batchService.CountCsvItems(csvContent);
-        if (rowCount == 0)
+        var parsedBatch = _batchService.ParseCsv(csvContent);
+        if (parsedBatch.Count == 0)
         {
             return BadRequest(new ApiErrorResponse
             {
@@ -345,22 +366,22 @@ public partial class PaymentsController : ControllerBase
             });
         }
 
-        if (rowCount > _options.MaxBatchSize)
+        if (parsedBatch.Count > _options.MaxBatchSize)
         {
             return BadRequest(new ApiErrorResponse
             {
-                Message = $"Batch size ({rowCount}) exceeds the maximum allowed limit of {_options.MaxBatchSize} items.",
+                Message = $"Batch size ({parsedBatch.Count}) exceeds the maximum allowed limit of {_options.MaxBatchSize} items.",
                 CorrelationId = HttpContext.TraceIdentifier
             });
         }
 
-        if (TryCreateRateLimitResponse(permitCount: rowCount, out var rateLimitResult))
+        if (TryCreateRateLimitResponse(permitCount: parsedBatch.Count, out var rateLimitResult))
         {
             return rateLimitResult;
         }
 
-        var response = await _batchService.ImportPaymentsFromCsvAsync(
-            csvContent,
+        var response = await _batchService.ImportPaymentsAsync(
+            parsedBatch,
             failOnError,
             resolvedMerchantId,
             cancellationToken);
@@ -415,7 +436,7 @@ public partial class PaymentsController : ControllerBase
         }
 
         var trimmed = rawHeader.Trim();
-        if (!ValidMerchantIdRegex().IsMatch(trimmed))
+        if (!SafeHeaderIdentifier.IsValidIdentifier(trimmed))
         {
             merchantId = string.Empty;
             error = new ApiErrorResponse
@@ -431,6 +452,29 @@ public partial class PaymentsController : ControllerBase
         return true;
     }
 
-    [GeneratedRegex("^[a-zA-Z0-9._-]{1,64}$", RegexOptions.CultureInvariant)]
-    private static partial Regex ValidMerchantIdRegex();
+    private bool TryValidateIdempotencyKey(string? rawHeader, out string? normalizedKey, out ApiErrorResponse? error)
+    {
+        if (string.IsNullOrWhiteSpace(rawHeader))
+        {
+            normalizedKey = null;
+            error = null;
+            return true;
+        }
+
+        var trimmed = rawHeader.Trim();
+        if (!SafeHeaderIdentifier.IsValidIdempotencyKey(trimmed))
+        {
+            normalizedKey = null;
+            error = new ApiErrorResponse
+            {
+                Message = "The Idempotency-Key header must be 1 to 128 characters containing only letters, digits, '.', '_', '-', or ':'.",
+                CorrelationId = HttpContext.TraceIdentifier
+            };
+            return false;
+        }
+
+        normalizedKey = trimmed;
+        error = null;
+        return true;
+    }
 }

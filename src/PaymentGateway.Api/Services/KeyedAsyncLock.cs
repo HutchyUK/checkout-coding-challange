@@ -4,7 +4,7 @@ namespace PaymentGateway.Api.Services;
 /// Reference-counted per-key async lock that automatically removes and disposes idle <see cref="SemaphoreSlim"/>
 /// instances once the last waiter exits, preventing unbounded memory growth.
 /// </summary>
-public sealed class KeyedAsyncLock : IDisposable
+internal sealed class KeyedAsyncLock : IDisposable
 {
     private readonly object _gate = new();
     private readonly Dictionary<string, RefCountedSemaphore> _locks = new(StringComparer.Ordinal);

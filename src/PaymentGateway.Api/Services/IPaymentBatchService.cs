@@ -5,16 +5,35 @@ using PaymentGateway.Api.Models.Responses;
 namespace PaymentGateway.Api.Services;
 
 /// <summary>
+/// Represents a pre-parsed CSV payment batch so the caller can enforce batch size limits and
+/// item-weighted rate limits without parsing the CSV payload twice.
+/// </summary>
+public sealed class ParsedCsvBatch
+{
+    internal ParsedCsvBatch(IReadOnlyList<ParsedBatchItem> items)
+    {
+        Items = items;
+    }
+
+    internal IReadOnlyList<ParsedBatchItem> Items { get; }
+
+    /// <summary>
+    /// Gets the number of data rows parsed from the CSV payload.
+    /// </summary>
+    public int Count => Items.Count;
+}
+
+/// <summary>
 /// Service abstraction for batch payment import via JSON or CSV.
 /// </summary>
 public interface IPaymentBatchService
 {
     /// <summary>
-    /// Parses CSV content into batch items for pre-flight count and rate-limit validation.
+    /// Parses CSV content once into a <see cref="ParsedCsvBatch"/> for pre-flight validation and import.
     /// </summary>
     /// <param name="csvContent">The raw CSV text.</param>
-    /// <returns>The number of data rows parsed from the CSV.</returns>
-    int CountCsvItems(string csvContent);
+    /// <returns>The parsed CSV batch.</returns>
+    ParsedCsvBatch ParseCsv(string csvContent);
 
     /// <summary>
     /// Imports a batch of payment requests with configurable fail-fast or partial-success semantics.
@@ -34,9 +53,9 @@ public interface IPaymentBatchService
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Imports a batch of payment requests from CSV content (columns: CardNumber,ExpiryMonth,ExpiryYear,Currency,Amount,Cvv).
+    /// Imports a pre-parsed CSV payment batch with configurable fail-fast or partial-success semantics.
     /// </summary>
-    /// <param name="csvContent">The raw CSV text.</param>
+    /// <param name="batch">The pre-parsed CSV batch returned by <see cref="ParseCsv"/>.</param>
     /// <param name="failOnError">
     /// When <c>true</c>, upfront parse/validation failures abort before calling the bank; mid-batch failures halt
     /// remaining items while preserving any payments already processed by the acquiring bank.
@@ -44,8 +63,8 @@ public interface IPaymentBatchService
     /// <param name="merchantId">The owning merchant identifier.</param>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>A summary of the batch import outcome and per-item results.</returns>
-    Task<ImportPaymentsResponse> ImportPaymentsFromCsvAsync(
-        string csvContent,
+    Task<ImportPaymentsResponse> ImportPaymentsAsync(
+        ParsedCsvBatch batch,
         bool failOnError,
         string merchantId = Payment.DefaultMerchantId,
         CancellationToken cancellationToken = default);
