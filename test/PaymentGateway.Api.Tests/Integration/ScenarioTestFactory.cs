@@ -57,6 +57,12 @@ public sealed class ScenarioTestFactory : WebApplicationFactory<PaymentsControll
             services.RemoveAll<IIdempotencyStore>();
             services.AddSingleton<IIdempotencyStore, InMemoryIdempotencyStore>();
 
+            services.RemoveAll<KeyedAsyncLock>();
+            services.AddSingleton<KeyedAsyncLock>();
+
+            services.RemoveAll<IPaymentWriteRateLimiter>();
+            services.AddSingleton<IPaymentWriteRateLimiter, PaymentWriteRateLimiter>();
+
             services.AddHttpClient<IBankSimulatorClient, BankSimulatorClient>()
                 .ConfigurePrimaryHttpMessageHandler(() => BankHandler);
 
