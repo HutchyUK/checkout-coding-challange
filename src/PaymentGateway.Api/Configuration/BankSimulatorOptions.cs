@@ -26,6 +26,12 @@ public class BankSimulatorOptions
     public int TimeoutSeconds { get; set; } = 10;
 
     /// <summary>
+    /// Enables or disables the circuit breaker on acquiring bank calls.
+    /// Disable locally if running repeated synthetic test cards ending in '0' that return 503.
+    /// </summary>
+    public bool CircuitBreakerEnabled { get; set; } = true;
+
+    /// <summary>
     /// Failure ratio (0.1 to 1.0) at which the circuit breaker opens.
     /// </summary>
     [Range(0.1, 1.0)]

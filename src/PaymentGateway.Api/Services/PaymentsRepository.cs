@@ -7,62 +7,48 @@ using PaymentGateway.Api.Models.Requests;
 namespace PaymentGateway.Api.Services;
 
 /// <summary>
-/// Thread-safe in-memory repository for storing, querying, and retrieving processed payments,
-/// with an O(1) secondary index for recent authorized duplicate detection.
+/// Thread-safe, append-only in-memory repository for storing, querying, and retrieving merchant-scoped payments,
+/// with an O(1) in-memory secondary index for recent authorized duplicate detection.
 /// </summary>
 public class PaymentsRepository : IPaymentsRepository
 {
+    private const int FingerprintPruneThreshold = 1024;
+    private static readonly TimeSpan MaxFingerprintRetention = TimeSpan.FromHours(24);
+
     private readonly ConcurrentDictionary<Guid, Payment> _payments = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _latestAuthorizedByFingerprint = new(StringComparer.Ordinal);
 
     /// <inheritdoc />
-    public void Add(Payment payment)
+    public void Add(Payment payment, string? authorizedFingerprint = null)
     {
         ArgumentNullException.ThrowIfNull(payment);
         _payments[payment.Id] = payment;
 
-        if (payment.Status == PaymentStatus.Authorized && !string.IsNullOrEmpty(payment.Fingerprint))
+        if (payment.Status == PaymentStatus.Authorized && !string.IsNullOrEmpty(authorizedFingerprint))
         {
+            if (_latestAuthorizedByFingerprint.Count >= FingerprintPruneThreshold)
+            {
+                PruneExpiredFingerprints(payment.CreatedAtUtc - MaxFingerprintRetention);
+            }
+
             _latestAuthorizedByFingerprint.AddOrUpdate(
-                payment.Fingerprint,
+                authorizedFingerprint,
                 payment.CreatedAtUtc,
                 (_, existing) => payment.CreatedAtUtc > existing ? payment.CreatedAtUtc : existing);
         }
     }
 
     /// <inheritdoc />
-    public void Remove(Guid id)
+    public Payment? Get(Guid id, string merchantId = Payment.DefaultMerchantId)
     {
-        if (!_payments.TryRemove(id, out var removed))
+        if (!_payments.TryGetValue(id, out var payment))
         {
-            return;
+            return null;
         }
 
-        if (removed.Status != PaymentStatus.Authorized || string.IsNullOrEmpty(removed.Fingerprint))
-        {
-            return;
-        }
-
-        var latestRemaining = _payments.Values
-            .Where(p => p.Status == PaymentStatus.Authorized
-                && string.Equals(p.Fingerprint, removed.Fingerprint, StringComparison.Ordinal))
-            .Select(p => (DateTimeOffset?)p.CreatedAtUtc)
-            .Max();
-
-        if (latestRemaining.HasValue)
-        {
-            _latestAuthorizedByFingerprint[removed.Fingerprint] = latestRemaining.Value;
-        }
-        else
-        {
-            _latestAuthorizedByFingerprint.TryRemove(removed.Fingerprint, out _);
-        }
-    }
-
-    /// <inheritdoc />
-    public Payment? Get(Guid id)
-    {
-        return _payments.GetValueOrDefault(id);
+        return string.Equals(payment.MerchantId, merchantId, StringComparison.Ordinal)
+            ? payment
+            : null;
     }
 
     /// <inheritdoc />
@@ -78,11 +64,12 @@ public class PaymentsRepository : IPaymentsRepository
     }
 
     /// <inheritdoc />
-    public PaymentQueryResult Query(PaymentQueryParameters query)
+    public PaymentQueryResult Query(PaymentQueryParameters query, string merchantId = Payment.DefaultMerchantId)
     {
         ArgumentNullException.ThrowIfNull(query);
 
-        IEnumerable<Payment> filtered = _payments.Values;
+        IEnumerable<Payment> filtered = _payments.Values
+            .Where(p => string.Equals(p.MerchantId, merchantId, StringComparison.Ordinal));
 
         if (query.Status.HasValue)
         {
@@ -131,5 +118,16 @@ public class PaymentsRepository : IPaymentsRepository
             Items = ordered.GetRange(offset, count),
             TotalCount = totalCount
         };
+    }
+
+    private void PruneExpiredFingerprints(DateTimeOffset cutoffUtc)
+    {
+        foreach (var kvp in _latestAuthorizedByFingerprint)
+        {
+            if (kvp.Value < cutoffUtc)
+            {
+                _latestAuthorizedByFingerprint.TryRemove(kvp);
+            }
+        }
     }
 }

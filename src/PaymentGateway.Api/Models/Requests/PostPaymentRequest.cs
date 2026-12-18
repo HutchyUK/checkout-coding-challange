@@ -24,7 +24,7 @@ public class PostPaymentRequest
     /// <example>12</example>
     [Required]
     [Range(1, 12)]
-    public int ExpiryMonth { get; set; }
+    public int? ExpiryMonth { get; set; }
 
     /// <summary>
     /// The four-digit card expiry year. Combined with <see cref="ExpiryMonth"/>, must be the current month or in the future.
@@ -32,7 +32,7 @@ public class PostPaymentRequest
     /// <example>2028</example>
     [Required]
     [Range(1, 9999)]
-    public int ExpiryYear { get; set; }
+    public int? ExpiryYear { get; set; }
 
     /// <summary>
     /// The 3-character ISO 4217 currency code. Supported values: GBP, USD, EUR.
@@ -49,7 +49,7 @@ public class PostPaymentRequest
     /// <example>1050</example>
     [Required]
     [Range(1, int.MaxValue)]
-    public int Amount { get; set; }
+    public int? Amount { get; set; }
 
     /// <summary>
     /// The card verification value (3 to 4 numeric digits).

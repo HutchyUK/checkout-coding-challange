@@ -16,14 +16,21 @@ public class ImportPaymentsResponse
     public int SucceededCount { get; set; }
 
     /// <summary>
-    /// Number of payments that failed validation or processing.
+    /// Number of payments that failed validation/processing or were not attempted after a fail-fast halt.
     /// </summary>
     public int FailedCount { get; set; }
 
     /// <summary>
-    /// Indicates whether the entire batch was rolled back because <c>failOnError=true</c> and at least one item failed.
+    /// Indicates whether processing was aborted because <c>failOnError=true</c> and at least one item failed.
     /// </summary>
-    public bool RolledBack { get; set; }
+    public bool Aborted { get; set; }
+
+    /// <summary>
+    /// Indicates whether the batch halted mid-processing after one or more earlier items were already
+    /// submitted to and persisted from the acquiring bank. Already-processed payments are intentionally
+    /// preserved (not deleted) because the acquiring bank does not support void/reversal calls.
+    /// </summary>
+    public bool PartialCommit { get; set; }
 
     /// <summary>
     /// Per-item processing results in the same order as the input batch.

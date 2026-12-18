@@ -16,9 +16,10 @@ public class GetPaymentResponse
     public PaymentStatus Status { get; set; }
 
     /// <summary>
-    /// Last four digits of the card number used for the payment.
+    /// Last four digits of the card number used for the payment, preserved as a 4-character string (including leading zeros).
     /// </summary>
-    public int CardNumberLastFour { get; set; }
+    /// <example>0041</example>
+    public string CardNumberLastFour { get; set; } = string.Empty;
 
     /// <summary>
     /// Card expiry month (1-12).

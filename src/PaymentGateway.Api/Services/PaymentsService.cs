@@ -1,27 +1,27 @@
-using System.ComponentModel.DataAnnotations;
-
 using Microsoft.Extensions.Options;
 
 using PaymentGateway.Api.Clients;
 using PaymentGateway.Api.Configuration;
 using PaymentGateway.Api.Mappers;
 using PaymentGateway.Api.Models;
+using PaymentGateway.Api.Models.Domain;
 using PaymentGateway.Api.Models.Requests;
 using PaymentGateway.Api.Models.Responses;
 using PaymentGateway.Api.Observability;
 using PaymentGateway.Common.Models;
-using PaymentGateway.Common.Utilities;
 
 namespace PaymentGateway.Api.Services;
 
 /// <summary>
-/// Coordinates payment authorization, idempotency, duplicate detection, batch import, and retrieval.
+/// Coordinates single-payment authorization, idempotency, concurrency-safe duplicate protection, and retrieval.
 /// </summary>
 public class PaymentsService : IPaymentsService
 {
     private readonly IBankSimulatorClient _bankSimulatorClient;
     private readonly IPaymentsRepository _paymentsRepository;
     private readonly IIdempotencyStore _idempotencyStore;
+    private readonly IPaymentFingerprintService _fingerprintService;
+    private readonly KeyedAsyncLock _duplicateLock;
     private readonly PaymentMapper _mapper;
     private readonly PaymentMetrics _metrics;
     private readonly TimeProvider _timeProvider;
@@ -35,6 +35,8 @@ public class PaymentsService : IPaymentsService
         IBankSimulatorClient bankSimulatorClient,
         IPaymentsRepository paymentsRepository,
         IIdempotencyStore idempotencyStore,
+        IPaymentFingerprintService fingerprintService,
+        KeyedAsyncLock duplicateLock,
         PaymentMapper mapper,
         PaymentMetrics metrics,
         TimeProvider timeProvider,
@@ -44,6 +46,8 @@ public class PaymentsService : IPaymentsService
         _bankSimulatorClient = bankSimulatorClient ?? throw new ArgumentNullException(nameof(bankSimulatorClient));
         _paymentsRepository = paymentsRepository ?? throw new ArgumentNullException(nameof(paymentsRepository));
         _idempotencyStore = idempotencyStore ?? throw new ArgumentNullException(nameof(idempotencyStore));
+        _fingerprintService = fingerprintService ?? throw new ArgumentNullException(nameof(fingerprintService));
+        _duplicateLock = duplicateLock ?? throw new ArgumentNullException(nameof(duplicateLock));
         _mapper = mapper ?? throw new ArgumentNullException(nameof(mapper));
         _metrics = metrics ?? throw new ArgumentNullException(nameof(metrics));
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
@@ -55,37 +59,43 @@ public class PaymentsService : IPaymentsService
     public Task<ProcessPaymentResult> ProcessPaymentAsync(
         PostPaymentRequest request,
         string? idempotencyKey = null,
+        string merchantId = Payment.DefaultMerchantId,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        ArgumentException.ThrowIfNullOrWhiteSpace(merchantId);
 
-        var fingerprint = ComputeFingerprint(request);
+        var fingerprint = _fingerprintService.ComputeFingerprint(merchantId, request);
 
         if (!string.IsNullOrWhiteSpace(idempotencyKey))
         {
+            // Explicit Idempotency-Key expresses merchant intent: same key replays, new key permits intentional repeat purchases.
             return _idempotencyStore.ExecuteAsync(
                 idempotencyKey.Trim(),
                 fingerprint,
-                () => ProcessCoreAsync(request, fingerprint, cancellationToken),
+                () => ExecuteBankAuthorizationAsync(request, merchantId, fingerprint, cancellationToken),
+                merchantId,
                 cancellationToken);
         }
 
-        return ProcessCoreAsync(request, fingerprint, cancellationToken);
+        return ProcessUnkeyedWithDuplicateGuardAsync(request, merchantId, fingerprint, cancellationToken);
     }
 
     /// <inheritdoc />
-    public GetPaymentResponse? GetPayment(Guid id)
+    public GetPaymentResponse? GetPayment(Guid id, string merchantId = Payment.DefaultMerchantId)
     {
-        var payment = _paymentsRepository.Get(id);
+        var payment = _paymentsRepository.Get(id, merchantId);
         return payment is null ? null : _mapper.ToGetPaymentResponse(payment);
     }
 
     /// <inheritdoc />
-    public PagedResponse<GetPaymentResponse> GetPayments(PaymentQueryParameters query)
+    public PagedResponse<GetPaymentResponse> GetPayments(
+        PaymentQueryParameters query,
+        string merchantId = Payment.DefaultMerchantId)
     {
         ArgumentNullException.ThrowIfNull(query);
 
-        var queryResult = _paymentsRepository.Query(query);
+        var queryResult = _paymentsRepository.Query(query, merchantId);
         var mapped = queryResult.Items.Select(_mapper.ToGetPaymentResponse).ToList();
 
         return new PagedResponse<GetPaymentResponse>
@@ -97,64 +107,49 @@ public class PaymentsService : IPaymentsService
         };
     }
 
-    /// <inheritdoc />
-    public Task<ImportPaymentsResponse> ImportPaymentsAsync(
-        IReadOnlyList<PostPaymentRequest> requests,
-        bool failOnError,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(requests);
-
-        var parsedItems = requests
-            .Select((req, index) => new ParsedBatchItem(index, req, null))
-            .ToList();
-
-        return ImportParsedItemsAsync(parsedItems, failOnError, cancellationToken);
-    }
-
-    /// <inheritdoc />
-    public Task<ImportPaymentsResponse> ImportPaymentsFromCsvAsync(
-        string csvContent,
-        bool failOnError,
-        CancellationToken cancellationToken = default)
-    {
-        var parsedItems = CsvPaymentParser.Parse(csvContent);
-        return ImportParsedItemsAsync(parsedItems, failOnError, cancellationToken);
-    }
-
-    private async Task<ProcessPaymentResult> ProcessCoreAsync(
+    private async Task<ProcessPaymentResult> ProcessUnkeyedWithDuplicateGuardAsync(
         PostPaymentRequest request,
+        string merchantId,
         string fingerprint,
         CancellationToken cancellationToken)
     {
+        if (_options.DuplicateWindowMinutes <= 0)
+        {
+            return await ExecuteBankAuthorizationAsync(request, merchantId, fingerprint, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        // Serialize check-then-authorize per keyed fingerprint so simultaneous identical unkeyed requests
+        // cannot race past duplicate detection and double-charge the card.
+        using var fingerprintLock = await _duplicateLock
+            .AcquireAsync(fingerprint, cancellationToken)
+            .ConfigureAwait(false);
+
         var now = _timeProvider.GetUtcNow();
         var duplicateWindowStart = now.AddMinutes(-_options.DuplicateWindowMinutes);
 
         if (_paymentsRepository.HasRecentAuthorizedDuplicate(fingerprint, duplicateWindowStart))
         {
-            var declinedDuplicate = _mapper.ToPayment(
-                request,
-                Guid.NewGuid(),
-                PaymentStatus.Declined,
-                authorizationCode: null,
-                fingerprint,
-                now);
-
-            _paymentsRepository.Add(declinedDuplicate);
-            _metrics.RecordPaymentOutcome("duplicate_declined", declinedDuplicate.Currency);
-
             _logger.LogWarning(
-                "Declined duplicate payment {PaymentId} for {Amount} {Currency} without contacting acquiring bank.",
-                declinedDuplicate.Id,
-                declinedDuplicate.Amount,
-                declinedDuplicate.Currency);
+                "Blocked duplicate unkeyed payment for merchant {MerchantId} ({Amount} {Currency}) within {WindowMinutes}m window.",
+                merchantId,
+                request.Amount,
+                request.Currency,
+                _options.DuplicateWindowMinutes);
 
-            return new ProcessPaymentResult(
-                _mapper.ToPostPaymentResponse(declinedDuplicate),
-                IsReplayed: false,
-                IsDuplicateDeclined: true);
+            throw new DuplicatePaymentException();
         }
 
+        return await ExecuteBankAuthorizationAsync(request, merchantId, fingerprint, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<ProcessPaymentResult> ExecuteBankAuthorizationAsync(
+        PostPaymentRequest request,
+        string merchantId,
+        string fingerprint,
+        CancellationToken cancellationToken)
+    {
         var bankRequest = _mapper.ToBankSimulatorRequest(request);
         var bankResponse = await _bankSimulatorClient
             .ProcessPaymentAsync(bankRequest, cancellationToken)
@@ -164,198 +159,31 @@ public class PaymentsService : IPaymentsService
             ? PaymentStatus.Authorized
             : PaymentStatus.Declined;
 
+        var now = _timeProvider.GetUtcNow();
         var payment = _mapper.ToPayment(
             request,
             Guid.NewGuid(),
+            merchantId,
             status,
             bankResponse.AuthorizationCode,
-            fingerprint,
             now);
 
-        _paymentsRepository.Add(payment);
+        _paymentsRepository.Add(
+            payment,
+            authorizedFingerprint: status == PaymentStatus.Authorized ? fingerprint : null);
 
         _metrics.RecordPaymentOutcome(
             status == PaymentStatus.Authorized ? "authorized" : "declined",
             payment.Currency);
 
         _logger.LogInformation(
-            "Processed payment {PaymentId} with status {PaymentStatus} for {Amount} {Currency}.",
+            "Processed payment {PaymentId} for merchant {MerchantId} with status {PaymentStatus} for {Amount} {Currency}.",
             payment.Id,
+            merchantId,
             payment.Status,
             payment.Amount,
             payment.Currency);
 
         return new ProcessPaymentResult(_mapper.ToPostPaymentResponse(payment));
-    }
-
-    private async Task<ImportPaymentsResponse> ImportParsedItemsAsync(
-        IReadOnlyList<ParsedBatchItem> items,
-        bool failOnError,
-        CancellationToken cancellationToken)
-    {
-        var results = new ImportPaymentItemResult[items.Count];
-        var validationFailed = ValidateBatchUpfront(items, results);
-
-        if (failOnError && validationFailed)
-        {
-            MarkBatchRolledBack(items, results, "Batch was aborted because another item failed validation.");
-            return BuildImportResponse(items.Count, results, rolledBack: true);
-        }
-
-        var persistedIds = new List<Guid>();
-        var rolledBack = false;
-
-        for (var i = 0; i < items.Count; i++)
-        {
-            if (results[i] is not null)
-            {
-                _metrics.RecordPaymentOutcome("rejected");
-                continue;
-            }
-
-            try
-            {
-                var processed = await ProcessPaymentAsync(items[i].Request!, idempotencyKey: null, cancellationToken)
-                    .ConfigureAwait(false);
-
-                persistedIds.Add(processed.Response.Id);
-                results[i] = new ImportPaymentItemResult
-                {
-                    Index = items[i].Index,
-                    Status = processed.Response.Status,
-                    Payment = processed.Response
-                };
-            }
-            catch (BankSimulatorUnavailableException)
-            {
-                _metrics.RecordPaymentOutcome("unavailable");
-                results[i] = CreateRejectedItem(items[i].Index, "BankSimulator", "Acquiring bank is temporarily unavailable.");
-
-                if (failOnError)
-                {
-                    rolledBack = true;
-                    foreach (var id in persistedIds)
-                    {
-                        _paymentsRepository.Remove(id);
-                    }
-
-                    MarkBatchRolledBack(items, results, "Batch was rolled back because another item failed processing.");
-                    break;
-                }
-            }
-        }
-
-        return BuildImportResponse(items.Count, results, rolledBack);
-    }
-
-    private bool ValidateBatchUpfront(IReadOnlyList<ParsedBatchItem> items, ImportPaymentItemResult[] results)
-    {
-        var anyFailed = false;
-
-        for (var i = 0; i < items.Count; i++)
-        {
-            var item = items[i];
-            if (item.ParseError is not null || item.Request is null)
-            {
-                anyFailed = true;
-                results[i] = CreateRejectedItem(item.Index, "Row", item.ParseError ?? "Invalid payment entry.");
-                continue;
-            }
-
-            var validationErrors = ValidateRequest(item.Request);
-            if (validationErrors.Count > 0)
-            {
-                anyFailed = true;
-                results[i] = new ImportPaymentItemResult
-                {
-                    Index = item.Index,
-                    Status = PaymentStatus.Rejected,
-                    Errors = validationErrors
-                };
-            }
-        }
-
-        return anyFailed;
-    }
-
-    private static void MarkBatchRolledBack(
-        IReadOnlyList<ParsedBatchItem> items,
-        ImportPaymentItemResult[] results,
-        string reason)
-    {
-        for (var i = 0; i < items.Count; i++)
-        {
-            if (results[i] is null || results[i].Payment is not null)
-            {
-                results[i] = CreateRejectedItem(items[i].Index, "Batch", reason);
-            }
-        }
-    }
-
-    private static ImportPaymentItemResult CreateRejectedItem(int index, string errorKey, string errorMessage)
-    {
-        return new ImportPaymentItemResult
-        {
-            Index = index,
-            Status = PaymentStatus.Rejected,
-            Errors = new Dictionary<string, string[]> { [errorKey] = [errorMessage] }
-        };
-    }
-
-    private static ImportPaymentsResponse BuildImportResponse(
-        int totalCount,
-        ImportPaymentItemResult[] results,
-        bool rolledBack)
-    {
-        var succeededCount = rolledBack ? 0 : results.Count(r => r.Payment is not null);
-        return new ImportPaymentsResponse
-        {
-            TotalCount = totalCount,
-            SucceededCount = succeededCount,
-            FailedCount = totalCount - succeededCount,
-            RolledBack = rolledBack,
-            Results = results
-        };
-    }
-
-    private Dictionary<string, string[]> ValidateRequest(PostPaymentRequest request)
-    {
-        var context = new ValidationContext(request, new TimeProviderServiceProvider(_timeProvider), items: null);
-        var validationResults = new List<ValidationResult>();
-        Validator.TryValidateObject(request, context, validationResults, validateAllProperties: true);
-
-        var errors = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        foreach (var result in validationResults)
-        {
-            var members = result.MemberNames.Any() ? result.MemberNames : ["Request"];
-            var message = result.ErrorMessage ?? "The supplied value is invalid.";
-
-            foreach (var member in members)
-            {
-                if (!errors.TryGetValue(member, out var list))
-                {
-                    list = [];
-                    errors[member] = list;
-                }
-
-                list.Add(message);
-            }
-        }
-
-        return errors.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToArray(), StringComparer.Ordinal);
-    }
-
-    private static string ComputeFingerprint(PostPaymentRequest request)
-    {
-        var canonical = $"{request.CardNumber}|{request.ExpiryMonth:D2}|{request.ExpiryYear:D4}|{request.Currency}|{request.Amount}";
-        return HashingUtility.ComputeSha256Hex(canonical);
-    }
-
-    private sealed class TimeProviderServiceProvider(TimeProvider timeProvider) : IServiceProvider
-    {
-        public object? GetService(Type serviceType)
-        {
-            return serviceType == typeof(TimeProvider) ? timeProvider : null;
-        }
     }
 }
