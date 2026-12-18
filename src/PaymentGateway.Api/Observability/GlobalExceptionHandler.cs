@@ -33,6 +33,34 @@ public sealed class GlobalExceptionHandler : IExceptionHandler
         Exception exception,
         CancellationToken cancellationToken)
     {
+        if (exception is OperationCanceledException && httpContext.RequestAborted.IsCancellationRequested)
+        {
+            _logger.LogInformation("Request {CorrelationId} was cancelled by the client.", httpContext.TraceIdentifier);
+            if (!httpContext.Response.HasStarted)
+            {
+                httpContext.Response.StatusCode = StatusCodes.Status499ClientClosedRequest;
+            }
+
+            return true;
+        }
+
+        if (exception is DuplicatePaymentException duplicateException)
+        {
+            _logger.LogWarning(duplicateException, "Duplicate unkeyed payment request blocked.");
+            _metrics.RecordPaymentOutcome("duplicate_blocked");
+
+            httpContext.Response.StatusCode = StatusCodes.Status409Conflict;
+            await httpContext.Response.WriteAsJsonAsync(
+                new ApiErrorResponse
+                {
+                    Message = duplicateException.Message,
+                    CorrelationId = httpContext.TraceIdentifier
+                },
+                cancellationToken);
+
+            return true;
+        }
+
         if (exception is IdempotencyConflictException conflictException)
         {
             _logger.LogWarning(conflictException, "Idempotency key conflict detected.");
@@ -43,6 +71,40 @@ public sealed class GlobalExceptionHandler : IExceptionHandler
                 new ApiErrorResponse
                 {
                     Message = "This Idempotency-Key has already been used with a different payment request.",
+                    CorrelationId = httpContext.TraceIdentifier
+                },
+                cancellationToken);
+
+            return true;
+        }
+
+        if (exception is BankSimulatorBadGatewayException badGatewayException)
+        {
+            _logger.LogError(badGatewayException, "Acquiring bank rejected the gateway request or returned an invalid payload.");
+            _metrics.RecordPaymentOutcome("bad_gateway");
+
+            httpContext.Response.StatusCode = StatusCodes.Status502BadGateway;
+            await httpContext.Response.WriteAsJsonAsync(
+                new ApiErrorResponse
+                {
+                    Message = "An upstream gateway error occurred while communicating with the acquiring bank.",
+                    CorrelationId = httpContext.TraceIdentifier
+                },
+                cancellationToken);
+
+            return true;
+        }
+
+        if (exception is BankSimulatorTimeoutException timeoutException)
+        {
+            _logger.LogError(timeoutException, "Acquiring bank request timed out; payment outcome is unknown.");
+            _metrics.RecordPaymentOutcome("timeout");
+
+            httpContext.Response.StatusCode = StatusCodes.Status504GatewayTimeout;
+            await httpContext.Response.WriteAsJsonAsync(
+                new ApiErrorResponse
+                {
+                    Message = "The acquiring bank timed out. The payment outcome is unknown; please reconcile before submitting a new payment.",
                     CorrelationId = httpContext.TraceIdentifier
                 },
                 cancellationToken);

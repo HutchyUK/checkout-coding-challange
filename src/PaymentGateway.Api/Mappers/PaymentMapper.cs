@@ -1,5 +1,3 @@
-using System.Globalization;
-
 using PaymentGateway.Api.Models;
 using PaymentGateway.Api.Models.BankSimulator;
 using PaymentGateway.Api.Models.Domain;
@@ -30,18 +28,18 @@ public partial class PaymentMapper
     /// </summary>
     /// <param name="request">The validated payment request.</param>
     /// <param name="id">The generated payment identifier.</param>
+    /// <param name="merchantId">The merchant identifier owning the payment.</param>
     /// <param name="status">The processing outcome (<see cref="PaymentStatus.Authorized"/> or <see cref="PaymentStatus.Declined"/>).</param>
     /// <param name="authorizationCode">The authorization code returned by the acquiring bank, if any.</param>
-    /// <param name="fingerprint">The deterministic SHA-256 fingerprint for duplicate detection.</param>
     /// <param name="createdAtUtc">The UTC timestamp when the payment was recorded.</param>
     /// <returns>The domain payment record.</returns>
     [MapProperty(nameof(PostPaymentRequest.CardNumber), nameof(Payment.CardNumberLastFour), Use = nameof(ExtractLastFour))]
     public partial Payment ToPayment(
         PostPaymentRequest request,
         Guid id,
+        string merchantId,
         PaymentStatus status,
         string? authorizationCode,
-        string fingerprint,
         DateTimeOffset createdAtUtc);
 
     /// <summary>
@@ -49,7 +47,6 @@ public partial class PaymentMapper
     /// </summary>
     /// <param name="payment">The stored payment.</param>
     /// <returns>The API response for a created payment.</returns>
-    [MapProperty(nameof(Payment.CardNumberLastFour), nameof(PostPaymentResponse.CardNumberLastFour), Use = nameof(ParseLastFour))]
     public partial PostPaymentResponse ToPostPaymentResponse(Payment payment);
 
     /// <summary>
@@ -57,13 +54,14 @@ public partial class PaymentMapper
     /// </summary>
     /// <param name="payment">The stored payment.</param>
     /// <returns>The API response for a retrieved payment.</returns>
-    [MapProperty(nameof(Payment.CardNumberLastFour), nameof(GetPaymentResponse.CardNumberLastFour), Use = nameof(ParseLastFour))]
     public partial GetPaymentResponse ToGetPaymentResponse(Payment payment);
 
     [UserMapping(Default = false)]
     private static string FormatExpiryDate(PostPaymentRequest request)
     {
-        return $"{request.ExpiryMonth:D2}/{request.ExpiryYear:D4}";
+        var month = MapRequiredInt(request.ExpiryMonth);
+        var year = MapRequiredInt(request.ExpiryYear);
+        return $"{month:D2}/{year:D4}";
     }
 
     [UserMapping(Default = false)]
@@ -72,9 +70,8 @@ public partial class PaymentMapper
         return StringMasking.GetLastCharacters(cardNumber, 4);
     }
 
-    [UserMapping(Default = false)]
-    private static int ParseLastFour(string cardNumberLastFour)
+    private static int MapRequiredInt(int? value)
     {
-        return int.Parse(cardNumberLastFour, CultureInfo.InvariantCulture);
+        return value ?? throw new InvalidOperationException("Validated payment request integer property cannot be null.");
     }
 }

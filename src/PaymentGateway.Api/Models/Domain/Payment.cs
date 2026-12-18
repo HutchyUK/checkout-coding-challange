@@ -6,17 +6,27 @@ namespace PaymentGateway.Api.Models.Domain;
 public class Payment
 {
     /// <summary>
+    /// Default merchant scope used when no explicit merchant identifier is supplied.
+    /// </summary>
+    public const string DefaultMerchantId = "default";
+
+    /// <summary>
     /// Unique identifier for the payment.
     /// </summary>
     public Guid Id { get; set; }
 
     /// <summary>
-    /// Processing status returned by the acquiring bank (or declined as a duplicate).
+    /// Identifier of the merchant owning this payment record for tenant isolation.
+    /// </summary>
+    public string MerchantId { get; set; } = DefaultMerchantId;
+
+    /// <summary>
+    /// Processing status returned by the acquiring bank (<see cref="PaymentStatus.Authorized"/> or <see cref="PaymentStatus.Declined"/>).
     /// </summary>
     public PaymentStatus Status { get; set; }
 
     /// <summary>
-    /// Exact last four digits of the card number, preserved as a string (including leading zeros).
+    /// Exact last four digits of the card number, preserved as a 4-character string (including leading zeros).
     /// </summary>
     public string CardNumberLastFour { get; set; } = string.Empty;
 
@@ -44,11 +54,6 @@ public class Payment
     /// Authorization code returned by the acquiring bank when authorized.
     /// </summary>
     public string? AuthorizationCode { get; set; }
-
-    /// <summary>
-    /// Deterministic SHA-256 fingerprint of payment attributes for PCI-safe duplicate detection.
-    /// </summary>
-    public string Fingerprint { get; set; } = string.Empty;
 
     /// <summary>
     /// UTC timestamp when the payment was recorded by the gateway.

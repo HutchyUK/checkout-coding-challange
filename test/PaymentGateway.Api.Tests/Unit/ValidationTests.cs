@@ -38,6 +38,25 @@ public class ValidationTests
         Assert.Empty(results);
     }
 
+    [Fact]
+    public void MissingNumericFields_FailWithRequiredErrorsInsteadOfRangeErrors()
+    {
+        var request = CreateValidRequest();
+        request.Amount = null;
+        request.ExpiryMonth = null;
+        request.ExpiryYear = null;
+
+        var results = Validate(request);
+
+        var amountError = Assert.Single(results, r => r.MemberNames.Contains(nameof(PostPaymentRequest.Amount)));
+        var monthError = Assert.Single(results, r => r.MemberNames.Contains(nameof(PostPaymentRequest.ExpiryMonth)));
+        var yearError = Assert.Single(results, r => r.MemberNames.Contains(nameof(PostPaymentRequest.ExpiryYear)));
+
+        Assert.Contains("required", amountError.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("required", monthError.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("required", yearError.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("1234567890123")]

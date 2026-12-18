@@ -13,6 +13,7 @@ using PaymentGateway.Common.Models;
 
 namespace PaymentGateway.Api.Tests.Integration;
 
+[Collection("ApiIntegration")]
 public class PaymentScenarioTests
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
@@ -45,7 +46,7 @@ public class PaymentScenarioTests
         Assert.NotNull(created);
         Assert.NotEqual(Guid.Empty, created.Id);
         Assert.Equal(PaymentStatus.Authorized, created.Status);
-        Assert.Equal(8877, created.CardNumberLastFour);
+        Assert.Equal("8877", created.CardNumberLastFour);
         Assert.Equal(request.ExpiryMonth, created.ExpiryMonth);
         Assert.Equal(request.ExpiryYear, created.ExpiryYear);
         Assert.Equal("GBP", created.Currency);
@@ -95,7 +96,7 @@ public class PaymentScenarioTests
         Assert.Equal(HttpStatusCode.Created, postResponse.StatusCode);
         Assert.NotNull(created);
         Assert.Equal(PaymentStatus.Declined, created.Status);
-        Assert.Equal(8878, created.CardNumberLastFour);
+        Assert.Equal("8878", created.CardNumberLastFour);
 
         var getResponse = await client.GetAsync($"/api/Payments/{created.Id}");
         var retrieved = await getResponse.Content.ReadFromJsonAsync<GetPaymentResponse>(JsonOptions);
@@ -104,7 +105,7 @@ public class PaymentScenarioTests
         Assert.NotNull(retrieved);
         Assert.Equal(created.Id, retrieved.Id);
         Assert.Equal(PaymentStatus.Declined, retrieved.Status);
-        Assert.Equal(8878, retrieved.CardNumberLastFour);
+        Assert.Equal("8878", retrieved.CardNumberLastFour);
         Assert.Equal("USD", retrieved.Currency);
         Assert.Equal(2500, retrieved.Amount);
 
@@ -151,13 +152,13 @@ public class PaymentScenarioTests
 
         Assert.NotNull(retrievedAuth);
         Assert.Equal(PaymentStatus.Authorized, retrievedAuth.Status);
-        Assert.Equal(1111, retrievedAuth.CardNumberLastFour);
+        Assert.Equal("1111", retrievedAuth.CardNumberLastFour);
         Assert.Equal("GBP", retrievedAuth.Currency);
         Assert.Equal(100, retrievedAuth.Amount);
 
         Assert.NotNull(retrievedDeclined);
         Assert.Equal(PaymentStatus.Declined, retrievedDeclined.Status);
-        Assert.Equal(2222, retrievedDeclined.CardNumberLastFour);
+        Assert.Equal("2222", retrievedDeclined.CardNumberLastFour);
         Assert.Equal("EUR", retrievedDeclined.Currency);
         Assert.Equal(200, retrievedDeclined.Amount);
 
@@ -264,7 +265,7 @@ public class PaymentScenarioTests
         var currencies = new[] { "GBP", "USD", "EUR" };
 
         // Fire 10 concurrent POST requests (alternating odd/even, never ending in 0)
-        var lastFourValues = new[] { 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1012 };
+        var lastFourValues = new[] { "1001", "1002", "1003", "1004", "1005", "1006", "1007", "1008", "1009", "1012" };
         var postTasks = lastFourValues.Select(async (lastFour, index) =>
         {
             var request = CreateValidRequest($"222240534324{lastFour}", currencies[index % 3], (index + 1) * 100);
@@ -273,7 +274,7 @@ public class PaymentScenarioTests
 
             var created = await response.Content.ReadFromJsonAsync<PostPaymentResponse>(JsonOptions);
             Assert.NotNull(created);
-            var expectedStatus = lastFour % 2 == 1 ? PaymentStatus.Authorized : PaymentStatus.Declined;
+            var expectedStatus = (lastFour[^1] - '0') % 2 == 1 ? PaymentStatus.Authorized : PaymentStatus.Declined;
             return new
             {
                 ExpectedLastFour = lastFour,
@@ -303,7 +304,7 @@ public class PaymentScenarioTests
     }
 
     [Fact]
-    public async Task Scenario7_LeadingZeroCardAndCvv_WireFormatAndMaskedRetrieval()
+    public async Task Scenario7_LeadingZeroCardAndCvv_PreservesLeadingZerosInWireAndApiResponses()
     {
         using var factory = new ScenarioTestFactory();
         using var client = factory.CreateClient();
@@ -326,7 +327,8 @@ public class PaymentScenarioTests
         Assert.Equal(HttpStatusCode.Created, postResponse.StatusCode);
         Assert.NotNull(created);
         Assert.Equal(PaymentStatus.Authorized, created.Status);
-        Assert.Equal(41, created.CardNumberLastFour);
+        Assert.Equal("0041", created.CardNumberLastFour);
+        Assert.Contains("\"cardNumberLastFour\":\"0041\"", postRawBody);
         Assert.DoesNotContain("2222405343240041", postRawBody);
         Assert.DoesNotContain("007", postRawBody);
 
@@ -339,14 +341,14 @@ public class PaymentScenarioTests
         Assert.Contains("\"amount\":1999", bankRequest.Body);
         Assert.Contains("\"cvv\":\"007\"", bankRequest.Body);
 
-        // Verify domain model preserved exact 4-char string "0041" while API returns mapped int 41
+        // Verify both domain model and GET API response preserve "0041"
         var storedDomainPayment = factory.Repository.Get(created.Id);
         Assert.NotNull(storedDomainPayment);
         Assert.Equal("0041", storedDomainPayment.CardNumberLastFour);
 
         var retrieved = await client.GetFromJsonAsync<GetPaymentResponse>($"/api/Payments/{created.Id}", JsonOptions);
         Assert.NotNull(retrieved);
-        Assert.Equal(41, retrieved.CardNumberLastFour);
+        Assert.Equal("0041", retrieved.CardNumberLastFour);
     }
 
     [Fact]
@@ -406,7 +408,7 @@ public class PaymentScenarioTests
     }
 
     [Fact]
-    public async Task Scenario9_DuplicatePaymentWithoutIdempotencyKey_ReturnsDeclinedWithoutCallingBank()
+    public async Task Scenario9_DuplicateProtection_BlocksUnkeyedWith409AndAllowsRepeatWithNewIdempotencyKey()
     {
         using var factory = new ScenarioTestFactory();
         using var client = factory.CreateClient();
@@ -420,24 +422,39 @@ public class PaymentScenarioTests
         Assert.NotNull(firstPayment);
         Assert.Equal(PaymentStatus.Authorized, firstPayment.Status);
 
-        // Identical payment submitted again without Idempotency-Key -> Declined without calling bank
+        // Identical unkeyed payment within duplicate window -> 409 Conflict without calling bank or fabricating Declined
         var duplicateResponse = await client.PostAsJsonAsync("/api/Payments", request);
-        var duplicatePayment = await duplicateResponse.Content.ReadFromJsonAsync<PostPaymentResponse>(JsonOptions);
+        var duplicateError = await duplicateResponse.Content.ReadFromJsonAsync<ApiErrorResponse>(JsonOptions);
 
-        Assert.Equal(HttpStatusCode.OK, duplicateResponse.StatusCode);
-        Assert.NotNull(duplicatePayment);
-        Assert.NotEqual(firstPayment.Id, duplicatePayment.Id);
-        Assert.Equal(PaymentStatus.Declined, duplicatePayment.Status);
+        Assert.Equal(HttpStatusCode.Conflict, duplicateResponse.StatusCode);
+        Assert.NotNull(duplicateError);
+        Assert.False(string.IsNullOrWhiteSpace(duplicateError.CorrelationId));
         Assert.Single(factory.BankHandler.PaymentRequests);
 
-        // Declined duplicate is retrievable for merchant audit/reconciliation
-        var retrieved = await client.GetFromJsonAsync<GetPaymentResponse>($"/api/Payments/{duplicatePayment.Id}", JsonOptions);
-        Assert.NotNull(retrieved);
-        Assert.Equal(PaymentStatus.Declined, retrieved.Status);
+        // Only the single real authorized payment exists (no fabricated Declined payment)
+        var storedList = await client.GetFromJsonAsync<PagedResponse<GetPaymentResponse>>("/api/Payments", JsonOptions);
+        Assert.NotNull(storedList);
+        Assert.Equal(1, storedList.TotalCount);
+
+        // Supplying a new Idempotency-Key allows an intentional repeat purchase (e.g., two identical coffees)
+        using var repeatMsg = new HttpRequestMessage(HttpMethod.Post, "/api/Payments")
+        {
+            Content = JsonContent.Create(request)
+        };
+        repeatMsg.Headers.Add(PaymentsController.IdempotencyKeyHeader, "second-coffee-key");
+
+        var repeatResponse = await client.SendAsync(repeatMsg);
+        var repeatPayment = await repeatResponse.Content.ReadFromJsonAsync<PostPaymentResponse>(JsonOptions);
+
+        Assert.Equal(HttpStatusCode.Created, repeatResponse.StatusCode);
+        Assert.NotNull(repeatPayment);
+        Assert.NotEqual(firstPayment.Id, repeatPayment.Id);
+        Assert.Equal(PaymentStatus.Authorized, repeatPayment.Status);
+        Assert.Equal(2, factory.BankHandler.PaymentRequests.Count);
     }
 
     [Fact]
-    public async Task Scenario10_JsonBatchImport_PartialSuccessAndAtomicRollback()
+    public async Task Scenario10_JsonBatchImport_PartialSuccessAndUpfrontValidationAbort()
     {
         using var factory = new ScenarioTestFactory();
         using var client = factory.CreateClient();
@@ -449,13 +466,14 @@ public class PaymentScenarioTests
             CreateValidRequest("2222405343245552", "EUR", 250)
         };
 
-        // 1. failOnError=true -> rolls back entire batch with 0 bank calls and 0 stored payments
+        // 1. failOnError=true with invalid item -> aborts BEFORE any bank calls (400 Bad Request)
         var atomicResponse = await client.PostAsJsonAsync("/api/Payments/import?failOnError=true", mixedBatch);
         var atomicResult = await atomicResponse.Content.ReadFromJsonAsync<ImportPaymentsResponse>(JsonOptions);
 
         Assert.Equal(HttpStatusCode.BadRequest, atomicResponse.StatusCode);
         Assert.NotNull(atomicResult);
-        Assert.True(atomicResult.RolledBack);
+        Assert.True(atomicResult.Aborted);
+        Assert.False(atomicResult.PartialCommit);
         Assert.Equal(0, atomicResult.SucceededCount);
         Assert.Empty(factory.BankHandler.PaymentRequests);
 
@@ -469,7 +487,8 @@ public class PaymentScenarioTests
 
         Assert.Equal(HttpStatusCode.OK, partialResponse.StatusCode);
         Assert.NotNull(partialResult);
-        Assert.False(partialResult.RolledBack);
+        Assert.False(partialResult.Aborted);
+        Assert.False(partialResult.PartialCommit);
         Assert.Equal(3, partialResult.TotalCount);
         Assert.Equal(2, partialResult.SucceededCount);
         Assert.Equal(1, partialResult.FailedCount);
@@ -503,7 +522,7 @@ public class PaymentScenarioTests
         Assert.Equal(HttpStatusCode.OK, importResponse.StatusCode);
         Assert.NotNull(importResult);
         Assert.Equal(3, importResult.SucceededCount);
-        Assert.False(importResult.RolledBack);
+        Assert.False(importResult.Aborted);
 
         // Filter GET /api/Payments by minAmount and status
         var filteredAll = await client.GetFromJsonAsync<PagedResponse<GetPaymentResponse>>(
@@ -519,12 +538,12 @@ public class PaymentScenarioTests
 
         Assert.NotNull(byCard);
         Assert.Equal(1, byCard.TotalCount);
-        Assert.Equal(7771, byCard.Items[0].CardNumberLastFour);
+        Assert.Equal("7771", byCard.Items[0].CardNumberLastFour);
         Assert.Equal(500, byCard.Items[0].Amount);
     }
 
     [Fact]
-    public async Task Scenario12_CircuitBreaker_OpensAfterConsecutiveFailuresAndReturnsRetryAfter()
+    public async Task Scenario12_CircuitBreaker_OpensAfterConsecutive503FailuresAndReturnsRetryAfter()
     {
         var overrides = new Dictionary<string, string?>
         {
@@ -554,7 +573,7 @@ public class PaymentScenarioTests
     }
 
     [Fact]
-    public async Task Scenario13_MidBatchBank503_WithFailOnErrorTrue_RollsBackPreviouslyPersistedPayments()
+    public async Task Scenario13_MidBatchBank503_WithFailOnErrorTrue_PreservesAuthorizedPaymentAndHaltsRemaining()
     {
         using var factory = new ScenarioTestFactory();
         using var client = factory.CreateClient();
@@ -563,26 +582,34 @@ public class PaymentScenarioTests
         {
             CreateValidRequest("2222405343246661", "GBP", 100), // valid & authorized
             CreateValidRequest("2222405343246660", "GBP", 200), // triggers bank 503
-            CreateValidRequest("2222405343246663", "GBP", 300)  // should never be sent
+            CreateValidRequest("2222405343246663", "GBP", 300)  // must NOT be sent
         };
 
         var importResponse = await client.PostAsJsonAsync("/api/Payments/import?failOnError=true", batch);
         var importResult = await importResponse.Content.ReadFromJsonAsync<ImportPaymentsResponse>(JsonOptions);
 
-        Assert.Equal(HttpStatusCode.BadRequest, importResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.MultiStatus, importResponse.StatusCode);
         Assert.NotNull(importResult);
-        Assert.True(importResult.RolledBack);
-        Assert.Equal(0, importResult.SucceededCount);
-        Assert.Equal(3, importResult.FailedCount);
-        Assert.All(importResult.Results, item => Assert.Equal(PaymentStatus.Rejected, item.Status));
+        Assert.True(importResult.Aborted);
+        Assert.True(importResult.PartialCommit);
+        Assert.Equal(1, importResult.SucceededCount);
+        Assert.Equal(2, importResult.FailedCount);
 
-        // Bank was called for item 0 and item 1 only (item 2 aborted)
+        // Item 0 was authorized by the bank and MUST remain preserved (never deleted locally)
+        Assert.Equal(PaymentStatus.Authorized, importResult.Results[0].Status);
+        Assert.NotNull(importResult.Results[0].Payment);
+        Assert.Equal(PaymentStatus.Rejected, importResult.Results[1].Status);
+        Assert.Equal(PaymentStatus.Rejected, importResult.Results[2].Status);
+
+        // Bank was called for item 0 and item 1 only (item 2 halted)
         Assert.Equal(2, factory.BankHandler.PaymentRequests.Count);
 
-        // Repository must be completely empty after rollback
-        var allPayments = await client.GetFromJsonAsync<PagedResponse<GetPaymentResponse>>("/api/Payments", JsonOptions);
-        Assert.NotNull(allPayments);
-        Assert.Equal(0, allPayments.TotalCount);
+        // Item 0 remains retrievable via GET /api/Payments/{id}
+        var persistedId = importResult.Results[0].Payment!.Id;
+        var retrieved = await client.GetFromJsonAsync<GetPaymentResponse>($"/api/Payments/{persistedId}", JsonOptions);
+        Assert.NotNull(retrieved);
+        Assert.Equal(PaymentStatus.Authorized, retrieved.Status);
+        Assert.Equal("6661", retrieved.CardNumberLastFour);
     }
 
     [Fact]
@@ -608,7 +635,7 @@ public class PaymentScenarioTests
 
         Assert.Equal(HttpStatusCode.OK, uploadResponse.StatusCode);
         Assert.NotNull(result);
-        Assert.False(result.RolledBack);
+        Assert.False(result.Aborted);
         Assert.Equal(4, result.TotalCount);
         Assert.Equal(2, result.SucceededCount);
         Assert.Equal(2, result.FailedCount);
@@ -634,7 +661,6 @@ public class PaymentScenarioTests
         using var factory = new ScenarioTestFactory();
         using var client = factory.CreateClient();
 
-        // Seed 5 distinct payments
         var seeds = new[]
         {
             CreateValidRequest("2222405343241001", "GBP", 100),
@@ -749,6 +775,197 @@ public class PaymentScenarioTests
         // Exactly 1 created (201) and 4 replayed (200 with X-Idempotent-Replayed: true)
         Assert.Equal(1, results.Count(r => r.StatusCode == HttpStatusCode.Created && !r.IsReplayed));
         Assert.Equal(4, results.Count(r => r.StatusCode == HttpStatusCode.OK && r.IsReplayed));
+    }
+
+    [Fact]
+    public async Task Scenario18_ConcurrentIdenticalUnkeyedRequests_SerializeViaLockAndChargeBankOnce()
+    {
+        using var factory = new ScenarioTestFactory();
+        factory.BankHandler.SimulatedDelay = TimeSpan.FromMilliseconds(50);
+        using var client = factory.CreateClient();
+
+        var request = CreateValidRequest("2222405343244111", "GBP", 777);
+
+        var tasks = Enumerable.Range(0, 5)
+            .Select(_ => client.PostAsJsonAsync("/api/Payments", request));
+
+        var responses = await Task.WhenAll(tasks);
+
+        // Only 1 request hits the bank; the other 4 are blocked as 409 Conflict
+        Assert.Single(factory.BankHandler.PaymentRequests);
+        Assert.Equal(1, responses.Count(r => r.StatusCode == HttpStatusCode.Created));
+        Assert.Equal(4, responses.Count(r => r.StatusCode == HttpStatusCode.Conflict));
+    }
+
+    [Fact]
+    public async Task Scenario19_Bank400ContractError_Returns502AndDoesNotTripCircuitBreaker()
+    {
+        var overrides = new Dictionary<string, string?>
+        {
+            ["BankSimulator:CircuitBreakerMinimumThroughput"] = "2",
+            ["BankSimulator:CircuitBreakerFailureRatio"] = "0.5",
+            ["BankSimulator:CircuitBreakerBreakDurationSeconds"] = "30"
+        };
+
+        using var factory = new ScenarioTestFactory(overrides);
+        using var client = factory.CreateClient();
+
+        factory.BankHandler.ForcedPaymentStatusCode = HttpStatusCode.BadRequest;
+
+        var first400 = await client.PostAsJsonAsync("/api/Payments", CreateValidRequest("2222405343248877", "GBP", 100));
+        var second400 = await client.PostAsJsonAsync("/api/Payments", CreateValidRequest("2222405343248879", "GBP", 200));
+
+        Assert.Equal(HttpStatusCode.BadGateway, first400.StatusCode);
+        Assert.Equal(HttpStatusCode.BadGateway, second400.StatusCode);
+
+        // Circuit breaker must still be CLOSED — next valid request reaches the bank and succeeds
+        factory.BankHandler.ForcedPaymentStatusCode = null;
+        var nextValid = await client.PostAsJsonAsync("/api/Payments", CreateValidRequest("2222405343248871", "GBP", 300));
+
+        Assert.Equal(HttpStatusCode.Created, nextValid.StatusCode);
+        Assert.Equal(3, factory.BankHandler.PaymentRequests.Count);
+    }
+
+    [Fact]
+    public async Task Scenario20_BankTimeout_Returns504AndPreventsIdempotentDoubleChargeOnRetry()
+    {
+        var overrides = new Dictionary<string, string?>
+        {
+            ["BankSimulator:TimeoutSeconds"] = "1",
+            ["BankSimulator:CircuitBreakerEnabled"] = "false"
+        };
+
+        using var factory = new ScenarioTestFactory(overrides);
+        factory.BankHandler.SimulatedDelay = TimeSpan.FromSeconds(3);
+        using var client = factory.CreateClient();
+
+        const string key = "timeout-idem-001";
+        var request = CreateValidRequest("2222405343248877", "GBP", 500);
+
+        using var firstMsg = new HttpRequestMessage(HttpMethod.Post, "/api/Payments")
+        {
+            Content = JsonContent.Create(request)
+        };
+        firstMsg.Headers.Add(PaymentsController.IdempotencyKeyHeader, key);
+
+        var firstResp = await client.SendAsync(firstMsg);
+        Assert.Equal(HttpStatusCode.GatewayTimeout, firstResp.StatusCode);
+        Assert.Single(factory.BankHandler.PaymentRequests);
+
+        // Even if the bank is now fast, retrying the timed-out Idempotency-Key returns 504 without double-charging
+        factory.BankHandler.SimulatedDelay = TimeSpan.Zero;
+        using var retryMsg = new HttpRequestMessage(HttpMethod.Post, "/api/Payments")
+        {
+            Content = JsonContent.Create(request)
+        };
+        retryMsg.Headers.Add(PaymentsController.IdempotencyKeyHeader, key);
+
+        var retryResp = await client.SendAsync(retryMsg);
+        Assert.Equal(HttpStatusCode.GatewayTimeout, retryResp.StatusCode);
+        Assert.Single(factory.BankHandler.PaymentRequests);
+    }
+
+    [Fact]
+    public async Task Scenario21_BatchImport_EnforcesMaxBatchSizeAndItemWeightedRateLimits()
+    {
+        var overrides = new Dictionary<string, string?>
+        {
+            ["PaymentGateway:MaxBatchSize"] = "3",
+            ["PaymentGateway:RateLimitingEnabled"] = "true",
+            ["PaymentGateway:RateLimitPermitLimit"] = "2",
+            ["PaymentGateway:RateLimitWindowSeconds"] = "60"
+        };
+
+        using var factory = new ScenarioTestFactory(overrides);
+        using var client = factory.CreateClient();
+
+        // 4 items exceeds MaxBatchSize (3) -> 400 Bad Request
+        var oversizedBatch = Enumerable.Range(1, 4)
+            .Select(i => CreateValidRequest($"222240534324887{i}", "GBP", i * 100))
+            .ToList();
+        var tooBigResp = await client.PostAsJsonAsync("/api/Payments/import", oversizedBatch);
+        Assert.Equal(HttpStatusCode.BadRequest, tooBigResp.StatusCode);
+
+        // 3 items is within MaxBatchSize (3) but exceeds RateLimitPermitLimit (2) -> 429 Too Many Requests
+        var rateLimitedBatch = oversizedBatch.Take(3).ToList();
+        var rateLimitedResp = await client.PostAsJsonAsync("/api/Payments/import", rateLimitedBatch);
+        Assert.Equal(HttpStatusCode.TooManyRequests, rateLimitedResp.StatusCode);
+        Assert.True(rateLimitedResp.Headers.Contains("Retry-After"));
+        Assert.Empty(factory.BankHandler.PaymentRequests);
+    }
+
+    [Fact]
+    public async Task Scenario22_MerchantTenantIsolation_ScopesAllReadAndWriteEndpoints()
+    {
+        using var factory = new ScenarioTestFactory();
+        using var client = factory.CreateClient();
+
+        // Merchant A creates a payment
+        using var postA = new HttpRequestMessage(HttpMethod.Post, "/api/Payments")
+        {
+            Content = JsonContent.Create(CreateValidRequest("2222405343245577", "GBP", 1000))
+        };
+        postA.Headers.Add(PaymentsController.MerchantIdHeader, "merchant-a");
+        var respA = await client.SendAsync(postA);
+        var paymentA = await respA.Content.ReadFromJsonAsync<PostPaymentResponse>(JsonOptions);
+        Assert.Equal(HttpStatusCode.Created, respA.StatusCode);
+        Assert.NotNull(paymentA);
+
+        // Merchant B cannot fetch Merchant A's payment by ID, list, or card suffix
+        using var getByIdB = new HttpRequestMessage(HttpMethod.Get, $"/api/Payments/{paymentA.Id}");
+        getByIdB.Headers.Add(PaymentsController.MerchantIdHeader, "merchant-b");
+        Assert.Equal(HttpStatusCode.NotFound, (await client.SendAsync(getByIdB)).StatusCode);
+
+        using var listB = new HttpRequestMessage(HttpMethod.Get, "/api/Payments");
+        listB.Headers.Add(PaymentsController.MerchantIdHeader, "merchant-b");
+        var pagedB = await (await client.SendAsync(listB)).Content.ReadFromJsonAsync<PagedResponse<GetPaymentResponse>>(JsonOptions);
+        Assert.NotNull(pagedB);
+        Assert.Equal(0, pagedB.TotalCount);
+
+        using var byCardB = new HttpRequestMessage(HttpMethod.Get, "/api/Payments/card/5577");
+        byCardB.Headers.Add(PaymentsController.MerchantIdHeader, "merchant-b");
+        var cardPagedB = await (await client.SendAsync(byCardB)).Content.ReadFromJsonAsync<PagedResponse<GetPaymentResponse>>(JsonOptions);
+        Assert.NotNull(cardPagedB);
+        Assert.Equal(0, cardPagedB.TotalCount);
+
+        // Merchant A can retrieve its own payment
+        using var getByIdA = new HttpRequestMessage(HttpMethod.Get, $"/api/Payments/{paymentA.Id}");
+        getByIdA.Headers.Add(PaymentsController.MerchantIdHeader, "merchant-a");
+        Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(getByIdA)).StatusCode);
+
+        // Invalid X-Merchant-Id returns 400 Bad Request
+        using var invalidMerchant = new HttpRequestMessage(HttpMethod.Get, "/api/Payments");
+        invalidMerchant.Headers.Add(PaymentsController.MerchantIdHeader, "bad merchant!@#");
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.SendAsync(invalidMerchant)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Scenario23_MissingAmountInJson_ReturnsRequiredValidationError()
+    {
+        using var factory = new ScenarioTestFactory();
+        using var client = factory.CreateClient();
+
+        var futureYear = DateTimeOffset.UtcNow.Year + 1;
+        var rawJson = $$"""
+            {
+              "cardNumber": "2222405343248877",
+              "expiryMonth": 12,
+              "expiryYear": {{futureYear}},
+              "currency": "GBP",
+              "cvv": "123"
+            }
+            """;
+
+        using var content = new StringContent(rawJson, Encoding.UTF8, "application/json");
+        var response = await client.PostAsync("/api/Payments", content);
+        var rejected = await response.Content.ReadFromJsonAsync<RejectedPaymentResponse>(JsonOptions);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.NotNull(rejected);
+        Assert.Equal(PaymentStatus.Rejected, rejected.Status);
+        Assert.True(rejected.Errors.TryGetValue("Amount", out var amountErrors));
+        Assert.Contains(amountErrors, msg => msg.Contains("required", StringComparison.OrdinalIgnoreCase));
+        Assert.Empty(factory.BankHandler.PaymentRequests);
     }
 
     private static PostPaymentRequest CreateValidRequest(

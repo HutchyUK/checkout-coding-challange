@@ -48,9 +48,10 @@ public class PaymentMapperTests
         };
 
         var now = new DateTimeOffset(2026, 12, 12, 10, 0, 0, TimeSpan.Zero);
-        var payment = _mapper.ToPayment(request, id, PaymentStatus.Authorized, "auth-123", "fp-abc", now);
+        var payment = _mapper.ToPayment(request, id, "merchant-1", PaymentStatus.Authorized, "auth-123", now);
 
         Assert.Equal(id, payment.Id);
+        Assert.Equal("merchant-1", payment.MerchantId);
         Assert.Equal(PaymentStatus.Authorized, payment.Status);
         Assert.Equal("0042", payment.CardNumberLastFour);
         Assert.Equal(11, payment.ExpiryMonth);
@@ -58,18 +59,18 @@ public class PaymentMapperTests
         Assert.Equal("USD", payment.Currency);
         Assert.Equal(500, payment.Amount);
         Assert.Equal("auth-123", payment.AuthorizationCode);
-        Assert.Equal("fp-abc", payment.Fingerprint);
         Assert.Equal(now, payment.CreatedAtUtc);
     }
 
     [Fact]
-    public void ToPostAndGetPaymentResponses_MapDomainPaymentCorrectly()
+    public void ToPostAndGetPaymentResponses_MapDomainPaymentPreservingLeadingZeros()
     {
         var payment = new Payment
         {
             Id = Guid.NewGuid(),
+            MerchantId = "merchant-1",
             Status = PaymentStatus.Declined,
-            CardNumberLastFour = "8872",
+            CardNumberLastFour = "0042",
             ExpiryMonth = 8,
             ExpiryYear = 2029,
             Currency = "EUR",
@@ -81,7 +82,7 @@ public class PaymentMapperTests
 
         Assert.Equal(payment.Id, postResponse.Id);
         Assert.Equal(PaymentStatus.Declined, postResponse.Status);
-        Assert.Equal(8872, postResponse.CardNumberLastFour);
+        Assert.Equal("0042", postResponse.CardNumberLastFour);
         Assert.Equal(8, postResponse.ExpiryMonth);
         Assert.Equal(2029, postResponse.ExpiryYear);
         Assert.Equal("EUR", postResponse.Currency);
@@ -89,7 +90,7 @@ public class PaymentMapperTests
 
         Assert.Equal(payment.Id, getResponse.Id);
         Assert.Equal(PaymentStatus.Declined, getResponse.Status);
-        Assert.Equal(8872, getResponse.CardNumberLastFour);
+        Assert.Equal("0042", getResponse.CardNumberLastFour);
         Assert.Equal(8, getResponse.ExpiryMonth);
         Assert.Equal(2029, getResponse.ExpiryYear);
         Assert.Equal("EUR", getResponse.Currency);

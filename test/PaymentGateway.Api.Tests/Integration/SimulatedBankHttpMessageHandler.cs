@@ -25,6 +25,16 @@ public sealed class SimulatedBankHttpMessageHandler : HttpMessageHandler
     public bool IsAvailable { get; set; } = true;
 
     /// <summary>
+    /// Optional forced HTTP status code returned for <c>POST /payments</c> requests (e.g., to test 400 Bad Request handling).
+    /// </summary>
+    public HttpStatusCode? ForcedPaymentStatusCode { get; set; }
+
+    /// <summary>
+    /// Optional artificial latency applied to <c>POST /payments</c> requests (e.g., to test timeouts and concurrency locking).
+    /// </summary>
+    public TimeSpan SimulatedDelay { get; set; } = TimeSpan.Zero;
+
+    /// <summary>
     /// Gets all captured requests sent to the simulated bank.
     /// </summary>
     public IReadOnlyCollection<CapturedBankRequest> Requests => _requests.ToArray();
@@ -55,6 +65,19 @@ public sealed class SimulatedBankHttpMessageHandler : HttpMessageHandler
         if (request.Method == HttpMethod.Get)
         {
             return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+
+        if (SimulatedDelay > TimeSpan.Zero)
+        {
+            await Task.Delay(SimulatedDelay, cancellationToken);
+        }
+
+        if (ForcedPaymentStatusCode is { } forcedStatus)
+        {
+            return new HttpResponseMessage(forcedStatus)
+            {
+                Content = new StringContent("""{"error_message":"Forced bank response"}""", Encoding.UTF8, "application/json")
+            };
         }
 
         if (request.Method != HttpMethod.Post || request.RequestUri?.AbsolutePath != "/payments" || body is null)

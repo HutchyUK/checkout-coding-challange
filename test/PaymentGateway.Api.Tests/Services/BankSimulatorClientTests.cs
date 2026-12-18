@@ -10,6 +10,8 @@ using PaymentGateway.Api.Clients;
 using PaymentGateway.Api.Models.BankSimulator;
 using PaymentGateway.Api.Observability;
 
+using Polly.Timeout;
+
 namespace PaymentGateway.Api.Tests.Services;
 
 public class BankSimulatorClientTests : IDisposable
@@ -20,13 +22,14 @@ public class BankSimulatorClientTests : IDisposable
     {
         _metrics.Dispose();
     }
+
     [Fact]
     public async Task ProcessPaymentAsync_WhenAuthorized_SendsSnakeCasePayloadAndReturnsResponse()
     {
         string? capturedBody = null;
         Uri? capturedUri = null;
 
-        var handlerMock = CreateHandlerMock(async request =>
+        var handlerMock = CreateHandlerMock(async (request, _) =>
         {
             capturedUri = request.RequestUri;
             capturedBody = await request.Content!.ReadAsStringAsync();
@@ -64,7 +67,7 @@ public class BankSimulatorClientTests : IDisposable
     [Fact]
     public async Task ProcessPaymentAsync_WhenDeclined_ReturnsUnauthorizedResponse()
     {
-        var handlerMock = CreateHandlerMock(_ =>
+        var handlerMock = CreateHandlerMock((_, _) =>
             Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(
@@ -80,21 +83,68 @@ public class BankSimulatorClientTests : IDisposable
         Assert.False(result.Authorized);
     }
 
-    [Theory]
-    [InlineData(HttpStatusCode.ServiceUnavailable)]
-    [InlineData(HttpStatusCode.BadRequest)]
-    public async Task ProcessPaymentAsync_WhenNonSuccessStatus_ThrowsBankSimulatorUnavailableException(
-        HttpStatusCode statusCode)
+    [Fact]
+    public async Task ProcessPaymentAsync_WhenBankReturns503_ThrowsBankSimulatorUnavailableException()
     {
-        var handlerMock = CreateHandlerMock(_ =>
-            Task.FromResult(new HttpResponseMessage(statusCode)));
+        var handlerMock = CreateHandlerMock((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)));
 
         var client = CreateClient(handlerMock.Object);
 
         var ex = await Assert.ThrowsAsync<BankSimulatorUnavailableException>(
             () => client.ProcessPaymentAsync(CreateRequest()));
 
-        Assert.Equal(statusCode, ex.StatusCode);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+    }
+
+    [Fact]
+    public async Task ProcessPaymentAsync_WhenBankReturns400_ThrowsBankSimulatorBadGatewayException()
+    {
+        var handlerMock = CreateHandlerMock((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)));
+
+        var client = CreateClient(handlerMock.Object);
+
+        var ex = await Assert.ThrowsAsync<BankSimulatorBadGatewayException>(
+            () => client.ProcessPaymentAsync(CreateRequest()));
+
+        Assert.Equal(HttpStatusCode.BadRequest, ex.StatusCode);
+    }
+
+    [Fact]
+    public async Task ProcessPaymentAsync_WhenBankTimesOut_ThrowsBankSimulatorTimeoutException()
+    {
+        var handlerMock = new Mock<HttpMessageHandler>();
+        handlerMock
+            .Protected()
+            .Setup<Task<HttpResponseMessage>>(
+                "SendAsync",
+                ItExpr.IsAny<HttpRequestMessage>(),
+                ItExpr.IsAny<CancellationToken>())
+            .ThrowsAsync(new TimeoutRejectedException("Timed out"));
+
+        var client = CreateClient(handlerMock.Object);
+
+        await Assert.ThrowsAsync<BankSimulatorTimeoutException>(
+            () => client.ProcessPaymentAsync(CreateRequest()));
+    }
+
+    [Fact]
+    public async Task ProcessPaymentAsync_WhenCallerCancels_RethrowsOperationCanceledExceptionWithoutBankFailure()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        var handlerMock = CreateHandlerMock((_, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        });
+
+        var client = CreateClient(handlerMock.Object);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => client.ProcessPaymentAsync(CreateRequest(), cts.Token));
     }
 
     [Fact]
@@ -126,7 +176,7 @@ public class BankSimulatorClientTests : IDisposable
     }
 
     private static Mock<HttpMessageHandler> CreateHandlerMock(
-        Func<HttpRequestMessage, Task<HttpResponseMessage>> responder)
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder)
     {
         var handlerMock = new Mock<HttpMessageHandler>();
         handlerMock
@@ -135,7 +185,7 @@ public class BankSimulatorClientTests : IDisposable
                 "SendAsync",
                 ItExpr.IsAny<HttpRequestMessage>(),
                 ItExpr.IsAny<CancellationToken>())
-            .Returns((HttpRequestMessage request, CancellationToken _) => responder(request));
+            .Returns((HttpRequestMessage request, CancellationToken ct) => responder(request, ct));
 
         return handlerMock;
     }

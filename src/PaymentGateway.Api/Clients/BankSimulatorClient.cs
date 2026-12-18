@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 
 using Microsoft.Extensions.Options;
 
@@ -62,9 +64,34 @@ public class BankSimulatorClient : IBankSimulatorClient
 
             if (!response.IsSuccessStatusCode)
             {
+                if (response.StatusCode == HttpStatusCode.RequestTimeout)
+                {
+                    _metrics.RecordBankSimulatorDuration(elapsedMs, "timeout");
+                    _logger.LogWarning(
+                        "Acquiring bank simulator returned HTTP 408 Request Timeout after {ElapsedMs:F1}ms; payment outcome is unknown.",
+                        elapsedMs);
+
+                    throw new BankSimulatorTimeoutException(
+                        "Acquiring bank simulator timed out; payment outcome is unknown.",
+                        response.StatusCode);
+                }
+
+                if ((int)response.StatusCode is >= 400 and < 500)
+                {
+                    _metrics.RecordBankSimulatorDuration(elapsedMs, "bad_gateway");
+                    _logger.LogError(
+                        "Acquiring bank simulator rejected gateway request with HTTP {StatusCode} after {ElapsedMs:F1}ms.",
+                        (int)response.StatusCode,
+                        elapsedMs);
+
+                    throw new BankSimulatorBadGatewayException(
+                        $"Acquiring bank simulator rejected the gateway request with HTTP {(int)response.StatusCode}.",
+                        response.StatusCode);
+                }
+
                 _metrics.RecordBankSimulatorDuration(elapsedMs, "error");
                 _logger.LogWarning(
-                    "Acquiring bank simulator returned non-success status code {StatusCode} after {ElapsedMs:F1}ms.",
+                    "Acquiring bank simulator returned transient error status code {StatusCode} after {ElapsedMs:F1}ms.",
                     (int)response.StatusCode,
                     elapsedMs);
 
@@ -73,15 +100,28 @@ public class BankSimulatorClient : IBankSimulatorClient
                     response.StatusCode);
             }
 
-            var result = await response.Content
-                .ReadFromJsonAsync<BankSimulatorResponse>(cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
+            BankSimulatorResponse? result;
+            try
+            {
+                result = await response.Content
+                    .ReadFromJsonAsync<BankSimulatorResponse>(cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (JsonException ex)
+            {
+                _metrics.RecordBankSimulatorDuration(elapsedMs, "bad_gateway");
+                _logger.LogError(ex, "Acquiring bank simulator returned malformed JSON after {ElapsedMs:F1}ms.", elapsedMs);
+                throw new BankSimulatorBadGatewayException(
+                    "Acquiring bank simulator returned a malformed JSON response.",
+                    response.StatusCode,
+                    ex);
+            }
 
             if (result is null)
             {
-                _metrics.RecordBankSimulatorDuration(elapsedMs, "error");
+                _metrics.RecordBankSimulatorDuration(elapsedMs, "bad_gateway");
                 _logger.LogError("Acquiring bank simulator returned an empty response body.");
-                throw new BankSimulatorUnavailableException(
+                throw new BankSimulatorBadGatewayException(
                     "Acquiring bank simulator returned an empty response.",
                     response.StatusCode);
             }
@@ -91,6 +131,19 @@ public class BankSimulatorClient : IBankSimulatorClient
         }
         catch (BankSimulatorUnavailableException)
         {
+            throw;
+        }
+        catch (BankSimulatorBadGatewayException)
+        {
+            throw;
+        }
+        catch (BankSimulatorTimeoutException)
+        {
+            throw;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Caller disconnected or cancelled the request — do not misreport as an acquiring bank outage.
             throw;
         }
         catch (BrokenCircuitException ex)
@@ -106,7 +159,20 @@ public class BankSimulatorClient : IBankSimulatorClient
                 retryAfterSeconds: retryAfterSeconds,
                 innerException: ex);
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or TimeoutRejectedException)
+        catch (Exception ex) when (ex is TimeoutRejectedException or TaskCanceledException)
+        {
+            var elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
+            _metrics.RecordBankSimulatorDuration(elapsedMs, "timeout");
+            _logger.LogError(
+                ex,
+                "Request to the acquiring bank simulator timed out after {ElapsedMs:F1}ms; payment outcome is unknown.",
+                elapsedMs);
+
+            throw new BankSimulatorTimeoutException(
+                "The acquiring bank request timed out; payment outcome is unknown.",
+                innerException: ex);
+        }
+        catch (HttpRequestException ex)
         {
             var elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
             _metrics.RecordBankSimulatorDuration(elapsedMs, "error");
